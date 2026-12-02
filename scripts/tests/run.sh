@@ -54,6 +54,28 @@ ok_() {
   fi
 }
 
+# other_ <name> <expected RULE> <workflow YAML> — the real pqc-scan.yml plus a second workflow file,
+# so the template-wide rules are tested on a file other than pqc-scan.yml
+other_() {
+  local name="$1" rule="$2" d="$tmp/$1"; mkdir -p "$d"
+  cp "$src" "$d/pqc-scan.yml"; printf '%b\n' "$3" > "$d/other.yml"
+  if bash "$check" "$d" >"$d/out" 2>&1; then
+    echo "FAIL $name: self-check passed, expected $rule"; failed=$((failed+1))
+  elif grep -q "other.yml:[0-9]* $rule " "$d/out"; then
+    echo "ok   $name ($rule)"; pass=$((pass+1))
+  else
+    echo "FAIL $name: expected $rule in other.yml, got:"; cat "$d/out"; failed=$((failed+1))
+  fi
+}
+OTHER_HEAD='name: other
+on: push
+permissions:
+  contents: read
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:'
+
 # PIN
 case_ unpinned-tag        PIN  's#actions/checkout@[0-9a-f]{40}#actions/checkout@v4#'
 case_ short-sha           PIN  's#upload-artifact@([0-9a-f]{12})[0-9a-f]{28}#upload-artifact@\1#'
@@ -113,11 +135,57 @@ case_ no-run-once         SANDBOX 's#run-once --config#scan --config#'
 case_ audit-not-always    AUDIT 's#^      - if: always\(\)$#      - if: success()#'
 case_ audit-other-path    AUDIT 's#path: pqc-audit/#path: other/#'
 case_ audit-no-retention  AUDIT '/retention-days: 30/d'
-# Pinned/safe variants that must pass (OQ-11 false positives)
+
+# --- G4 re-review (OQ-12): shell-form container CLIs, sandbox/audit/checkout evasions, allowlist ---
+# IMAGE: container CLI in any other form
+step_ cli-bash-c          IMAGE '      - run: bash -c "docker run --rm alpine:latest true"'
+step_ cli-abs-path        IMAGE '      - run: /usr/bin/docker run --rm alpine:3.20 true'
+step_ cli-quoted          IMAGE "      - run: '\"docker\" run --rm alpine:3.20 true'"
+step_ cli-global-opt      IMAGE '      - run: docker --log-level error run --rm alpine:3.20 true'
+step_ cli-podman          IMAGE '      - run: podman run --rm alpine:3.20 true'
+step_ cli-compose         IMAGE '      - run: docker compose -f x.yml up'
+case_ image-mismatch      IMAGE "0,/pqc-agent@sha256:[0-9a-f]{64}/s##pqc-agent@$DIGEST#"
+# INJECTION outside run:
+step_ inj-docker-args     INJECTION "      - uses: docker://alpine@$DIGEST\n        with:\n          entrypoint: sh\n          args: -c \"echo \${{ inputs.batch_id }}\""
+# SANDBOX: the run-once step must be exactly the template
+case_ sb-decoy-prefix     SANDBOX 's#^          docker run --rm --read-only#          true || docker run --rm --read-only#'
+case_ sb-readonly-zero    SANDBOX 's#docker run --rm --read-only#docker run --rm --read-only=0#'
+case_ sb-root-mount       SANDBOX 's#-v "\$PWD/pqc-audit:/audit"#-v "$PWD/pqc-audit:/audit" -v /:/host#'
+case_ sb-var-run-mount    SANDBOX 's#-v "\$PWD/pqc-audit:/audit"#-v "$PWD/pqc-audit:/audit" -v /var/run:/var/run#'
+case_ sb-seccomp          SANDBOX 's#docker run --rm --read-only#docker run --rm --security-opt seccomp=unconfined --read-only#'
+case_ sb-device           SANDBOX 's#docker run --rm --read-only#docker run --rm --device /dev/fuse --read-only#'
+case_ sb-quoted-run-once  SANDBOX 's#run-once --config#"run-once" --config#'
+# AUDIT
+case_ audit-always-false  AUDIT 's#^      - if: always\(\)$#      - if: always() \&\& false#'
+case_ audit-retention-1   AUDIT 's#retention-days: 30#retention-days: 1#'
+# CHECKOUT
+case_ co-casing           CHECKOUT '0,/actions\/checkout@/s##Actions/checkout@#; 0,/persist-credentials: false/s##persist-credentials: false\n          repository: acme/secret-app#'
+# ALLOWLIST: anything not in the fixed shape of pqc-scan.yml
+step_ al-git-clone        ALLOWLIST '      - run: git clone "https://x-access-token:$T@github.com/acme/app"'
+step_ al-binary-run       ALLOWLIST '      - run: !!binary ZWNobyBoaQ=='
+case_ al-no-validate      ALLOWLIST '/- name: Validate input/,/run: .\[\[/d'
+case_ al-validate-if      ALLOWLIST 's#^(      - name: Validate input)$#\1\n        if: false#'
+case_ al-validate-shell   ALLOWLIST 's#^(      - name: Validate input)$#\1\n        shell: python {0}#'
+case_ al-bash-env         ALLOWLIST 's#^(          JOB: .*)$#\1\n          BASH_ENV: /tmp/x#'
+case_ al-job-env          ALLOWLIST 's#^(  plan:)$#\1\n    env:\n      X: y#'
+case_ al-top-defaults     ALLOWLIST 's#^(jobs:)$#defaults:\n  run:\n    shell: bash\n\1#'
+case_ al-extra-job        ALLOWLIST 's#^(  plan:)$#  other:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n\1#'
+case_ al-plan-id          ALLOWLIST 's#^      - id: plan$#      - id: planner#'
+# Template-wide rules on a second workflow file
+other_ other-pin          PIN       "$OTHER_HEAD"'\n      - uses: actions/setup-node@v4'
+other_ other-docker       IMAGE     "$OTHER_HEAD"'\n      - run: docker run --rm alpine:3.20 true'
+other_ other-injection    INJECTION "$OTHER_HEAD"'\n      - run: echo ${{ github.event.head_commit.message }}'
+other_ other-container    IMAGE     "${OTHER_HEAD%$'\n'*}"'\n    container: alpine:3.20\n    steps:\n      - run: echo hi'
+other_ other-checkout     CHECKOUT  "$OTHER_HEAD"'\n      - uses: actions/checkout@'"$SHA"'\n        with:\n          repository: acme/app'
+
+# Pinned/safe variants that must pass (OQ-11 false positives and allowed customer edits)
 ok_   ok-platform-option  's#docker run --rm --read-only#docker run --rm --platform linux/amd64 --read-only#'
 ok_   ok-tag-and-digest   's#pqc-agent@sha256:#pqc-agent:0.1.0@sha256:#'
 ok_   ok-flow-permissions '/^  (contents|id-token): /d; s#^permissions:$#permissions: { contents: read, id-token: write }#'
-ok_   ok-equals-options   's#--tmpfs /work:rw,size=4g#--tmpfs=/work:rw,size=4g#'
+ok_   ok-tmpfs-size       's#size=4g#size=16g#'
+ok_   ok-retention-90     's#retention-days: 30#retention-days: 90#'
+ok_   ok-self-hosted      's#runs-on: ubuntu-latest#runs-on: [self-hosted, linux]#'
+ok_   ok-max-parallel     's#max-parallel: 5 #max-parallel: 10 #'
 
 echo "passed: $pass, failed: $failed"
 [[ $failed -eq 0 ]]
