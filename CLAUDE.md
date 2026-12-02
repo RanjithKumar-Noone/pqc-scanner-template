@@ -31,9 +31,12 @@ PQC_BUILD_RUNBOOK.md). The task prompt names the step and spec section to build.
    images by digest.
 
 ## Commands (Windows: run from Git Bash)
-- Template self-check (GH-13 + §4.4 rules; parses YAML with the digest-pinned yq image via Docker, or
-  PQC_YQ=yq): scripts/template-selfcheck.sh .github/workflows
-- Self-check tests (mutations of the real pqc-scan.yml; ~4 min on Windows): scripts/tests/run.sh
+- Template self-check (GH-13 + §4.4 rules; pqc-scan.yml is checked against an allowlist of its exact
+  shape, so any change to that workflow needs the allowlist in scripts/template-selfcheck.sh updated in
+  the same commit; parses YAML with the digest-pinned yq image via Docker, or PQC_YQ=yq):
+  scripts/template-selfcheck.sh .github/workflows
+- Self-check tests (mutations of the real pqc-scan.yml + a second workflow file; slow on Windows,
+  run in the background): scripts/tests/run.sh
 - Shellcheck: docker run --rm -v "$PWD:/repo" -w /repo --entrypoint shellcheck <actionlint image> scripts/*.sh scripts/tests/*.sh
 - Lint workflows: docker run --rm -v "$PWD:/repo" -w /repo <rhysd/actionlint image pinned in .github/workflows/template-selfcheck.yml> -color
 - Test-ID coverage: scripts/check-test-ids.sh docs/specs/P2-05-GITHUB-AND-MODE-B.md --only '^GH-13$'

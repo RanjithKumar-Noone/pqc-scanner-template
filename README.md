@@ -80,17 +80,40 @@ In the platform, open **Integrations → GitHub**. Choose your scanner repo and 
 
 ## Safety properties (checked by `template-selfcheck`)
 
+**`pqc-scan.yml` is checked against an allowlist.** It may contain only its fixed shape. That means only the top-level keys, the two jobs `plan` and `scan`, and these steps:
+- checkout
+- Validate input
+- plan
+- reader token
+- run-once
+- audit upload
+
+Each step may have only its own keys, `with:` and `env:` entries. Anything else fails the check, however it is written, including an extra step, an extra `env:` variable, a `shell:` override, or a `git clone`.
+
+The two `docker run` scripts must match their templates exactly. Only these may differ:
+- the image (pinned by digest, the same image in both)
+- the `--tmpfs` size of the `run-once` container
+- an optional `--platform <os/arch>` straight after `--rm`
+
 | Check | Why |
 |---|---|
 | `actionlint` (with shellcheck) passes | The workflow is valid and its scripts are sound |
 | Every `uses:` is pinned to a full 40-character commit SHA | A moved tag cannot change what runs |
-| Every container image (`docker run`/`create`, job `container:`, `services:`) is pinned by `@sha256:` digest | The exact image you reviewed is the one that runs |
-| No `${{ … }}` appears inside any `run:` script or `with: script:`; inputs go through `env:` | Prevents script injection through workflow inputs |
+| Every container image is pinned by `@sha256:` digest. Outside the two templates, no `run:` script in any workflow may call `docker`, `podman`, `nerdctl` or `buildah` | The exact image you reviewed is the one that runs |
+| No `${{ … }}` in any `run:` script, `with: script:`, or `with:` of a `docker://` step; inputs reach the shell only through the fixed `env:` entries | Prevents script injection through workflow inputs |
 | `permissions` is exactly `contents: read` and `id-token: write`, with no job-level permissions | Least privilege |
 | `on:` is only `workflow_dispatch` | Only the platform's dispatch (or you, by hand) starts a scan; nothing runs on PRs or pushes |
-| `actions/checkout` has no `repository:`, `token:` or `ssh-key:` | Only this scanner repo is checked out; scanned code is cloned only by the agent with your reader app |
-| The `run-once` container uses `--read-only` and `--tmpfs`, with no `--privileged`, `--cap-add`, host namespaces or Docker socket | Scanned code runs in a locked-down, throwaway container |
-| The audit artifact (`path: pqc-audit/`, `if: always()`, `retention-days`) is kept | You always keep a record of exactly what was sent |
+| `actions/checkout` sets nothing except `persist-credentials: false` | Only this scanner repo is checked out; scanned code is cloned only by the agent with your reader app |
+| The `run-once` container is exactly the read-only, tmpfs template | Scanned code runs in a locked-down, throwaway container |
+| The audit upload runs after `run-once` with exactly `if: always()`, `path: pqc-audit/` and `retention-days` of at least 30 | You always keep a record of exactly what was sent |
+
+**Edits that are allowed** (the self-check still passes):
+- changing `runs-on` (e.g. self-hosted runners), `max-parallel`, `timeout-minutes`, step names, `concurrency`
+- raising `retention-days` (30 or more) or the tmpfs size
+- adding `--platform`
+- restricting the reader token with `repositories:`
+
+Anything else means changing the template itself.
 
 The checks parse the workflows as YAML (with [yq](https://github.com/mikefarah/yq), run from a digest-pinned image), so they see the workflow the same way GitHub does. To run them locally you need Docker (Linux, macOS, or Git Bash on Windows). If you have `yq` v4 installed you can use it instead with `PQC_YQ=yq`.
 
