@@ -3,6 +3,7 @@
 # Each case copies the real .github/workflows/pqc-scan.yml, applies ONE mutation, and asserts the
 # self-check fails with the expected rule (case_/step_) or still passes (ok_). Mutating the real
 # workflow keeps the tests in step with it. Cases marked OQ-9/10/11 come from the S11b G4 review.
+# ONLY=<regex> runs only the cases whose name matches (the real-workflow "good" check always runs).
 # shellcheck disable=SC2016  # ${{ }} and $VARS in mutations are literal workflow text on purpose
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -30,6 +31,7 @@ mutate() { # <name> <sed program> → prints dir, or returns 1 if the mutation c
 # case_ <name> <expected RULE> <sed program applied to pqc-scan.yml>
 case_() {
   local name="$1" rule="$2" d
+  [[ "$name" =~ ${ONLY:-.} ]] || return 0  # ONLY=<regex> runs a subset of cases
   d=$(mutate "$1" "$3") || { echo "FAIL $name: mutation did not change the workflow"; failed=$((failed+1)); return; }
   if bash "$check" "$d" >"$d/out" 2>&1; then
     echo "FAIL $name: self-check passed, expected $rule"; failed=$((failed+1))
@@ -46,6 +48,7 @@ step_() { case_ "$1" "$2" "0,/^    steps:\$/s##    steps:\\n$3#"; }
 # ok_ <name> <sed program> — a pinned/safe variant that must still pass (false-positive guard)
 ok_() {
   local name="$1" d
+  [[ "$name" =~ ${ONLY:-.} ]] || return 0  # ONLY=<regex> runs a subset of cases
   d=$(mutate "$1" "$2") || { echo "FAIL $name: mutation did not change the workflow"; failed=$((failed+1)); return; }
   if bash "$check" "$d" >"$d/out" 2>&1; then
     echo "ok   $name (passes)"; pass=$((pass+1))
@@ -58,6 +61,7 @@ ok_() {
 # so the template-wide rules are tested on a file other than pqc-scan.yml
 other_() {
   local name="$1" rule="$2" d="$tmp/$1"; mkdir -p "$d"
+  [[ "$name" =~ ${ONLY:-.} ]] || return 0  # ONLY=<regex> runs a subset of cases
   cp "$src" "$d/pqc-scan.yml"; printf '%b\n' "$3" > "$d/other.yml"
   if bash "$check" "$d" >"$d/out" 2>&1; then
     echo "FAIL $name: self-check passed, expected $rule"; failed=$((failed+1))
@@ -160,6 +164,10 @@ case_ audit-always-false  AUDIT 's#^      - if: always\(\)$#      - if: always()
 case_ audit-retention-1   AUDIT 's#retention-days: 30#retention-days: 1#'
 # CHECKOUT
 case_ co-casing           CHECKOUT '0,/actions\/checkout@/s##Actions/checkout@#; 0,/persist-credentials: false/s##persist-credentials: false\n          repository: acme/secret-app#'
+# review 3: a second checkout before the audit upload would `git clean` pqc-audit/ away
+case_ co-audit-wipe       CHECKOUT "s#^(      - if: always\\(\\))\$#      - uses: actions/checkout@$SHA\\n        with:\\n          persist-credentials: false\\n\\1#"
+case_ co-second-in-plan   CHECKOUT "s#^(      - name: Validate input)\$#      - uses: actions/checkout@$SHA\\n\\1#"
+case_ co-missing-in-scan  CHECKOUT '/^  scan:/,${/actions\/checkout@/,+2d}'
 # ALLOWLIST: anything not in the fixed shape of pqc-scan.yml
 step_ al-git-clone        ALLOWLIST '      - run: git clone "https://x-access-token:$T@github.com/acme/app"'
 step_ al-binary-run       ALLOWLIST '      - run: !!binary ZWNobyBoaQ=='
