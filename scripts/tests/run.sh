@@ -14,6 +14,16 @@ pass=0; failed=0
 SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 DIGEST=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
+# ONLY must never silently shrink the suite: refused in CI, and an invalid regex is an error
+# (a regex that matches no case fails at the end).
+if [[ -n "${ONLY:-}" ]]; then
+  if [[ "${CI:-}" == true ]]; then echo "ONLY must not be set in CI (it would skip cases): ONLY=$ONLY"; exit 2; fi
+  rc=0
+  # shellcheck disable=SC2319  # the status of the [[ =~ ]] test is wanted: 2 means an invalid regex
+  [[ "" =~ $ONLY ]] 2>/dev/null || rc=$?
+  if (( rc == 2 )); then echo "ONLY is not a valid regex: $ONLY"; exit 2; fi
+fi
+
 # Good: the real workflow directory passes.
 if bash "$check" .github/workflows >"$tmp/out" 2>&1; then
   echo "ok   good: real workflows pass"; pass=$((pass+1))
@@ -179,6 +189,7 @@ case_ al-job-env          ALLOWLIST 's#^(  plan:)$#\1\n    env:\n      X: y#'
 case_ al-top-defaults     ALLOWLIST 's#^(jobs:)$#defaults:\n  run:\n    shell: bash\n\1#'
 case_ al-extra-job        ALLOWLIST 's#^(  plan:)$#  other:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n\1#'
 case_ al-plan-id          ALLOWLIST 's#^      - id: plan$#      - id: planner#'
+case_ al-second-reader    ALLOWLIST "s#^(      - if: always\\(\\))\$#      - uses: actions/create-github-app-token@$SHA\\n\\1#"  # review 4
 # Template-wide rules on a second workflow file
 other_ other-pin          PIN       "$OTHER_HEAD"'\n      - uses: actions/setup-node@v4'
 other_ other-docker       IMAGE     "$OTHER_HEAD"'\n      - run: docker run --rm alpine:3.20 true'
@@ -195,5 +206,23 @@ ok_   ok-retention-90     's#retention-days: 30#retention-days: 90#'
 ok_   ok-self-hosted      's#runs-on: ubuntu-latest#runs-on: [self-hosted, linux]#'
 ok_   ok-max-parallel     's#max-parallel: 5 #max-parallel: 10 #'
 
+# Guards for the ONLY filter itself (run only in a full run; the child runs never recurse into these).
+only_guard() { # <name> <expected exit> <expected text> <env assignments...>
+  local name="$1" want="$2" text="$3" rc=0; shift 3
+  [[ -z "${ONLY:-}" ]] || return 0
+  env "$@" bash "$0" >"$tmp/$name.out" 2>&1 || rc=$?
+  if [[ $rc -eq $want ]] && grep -q "$text" "$tmp/$name.out"; then
+    echo "ok   $name (exit $rc)"; pass=$((pass+1))
+  else
+    echo "FAIL $name: expected exit $want with '$text', got exit $rc:"; cat "$tmp/$name.out"; failed=$((failed+1))
+  fi
+}
+only_guard only-in-ci      2 'must not be set in CI' CI=true ONLY='^ok-'
+only_guard only-bad-regex  2 'not a valid regex'     CI= ONLY='('
+only_guard only-no-match   1 'matched no case'       CI= ONLY='^no-such-case$'
+
 echo "passed: $pass, failed: $failed"
+if [[ -n "${ONLY:-}" ]] && (( pass + failed <= 1 )); then
+  echo "ONLY matched no case: ONLY=$ONLY"; exit 1
+fi
 [[ $failed -eq 0 ]]
