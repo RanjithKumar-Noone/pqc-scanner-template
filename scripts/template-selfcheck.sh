@@ -18,6 +18,7 @@
 #               both templates use the same digest-pinned agent image
 #   INJECTION   (all files) no ${{ }} in run:, in `with: script:`, or in a docker:// step's `with:`
 #   CHECKOUT    (all files) actions/checkout (any casing) never gets repository:, token: or ssh-key:
+#               (pqc-scan) exactly one checkout per job, as its first step
 #   PERMISSIONS (pqc-scan) top-level permissions exactly contents: read + id-token: write; none per job
 #   TRIGGER     (pqc-scan) on: exactly workflow_dispatch
 #   SANDBOX     (pqc-scan) exactly one run-once step, matching the read-only/tmpfs template
@@ -261,6 +262,13 @@ for f in "${files[@]}"; do
     (( is_scan )) || continue
 
     # ---- job structure ----
+    # Exactly one checkout, as the first step: a later checkout's `clean: true` (git clean -ffdx) could
+    # delete pqc-audit/ before the audit upload (G4 review 3).
+    if [[ "$job" == plan || "$job" == scan ]]; then
+      if [[ "${kinds[checkout]:-0}" != 1 || "$order" != " checkout"* ]]; then
+        report "$f:0 CHECKOUT job '$job' must have exactly one actions/checkout, as its first step"
+      fi
+    fi
     case "$job" in
       plan)
         [[ "${kinds[validate]:-0}" == 1 && "${kinds[plan]:-0}" == 1 ]] \
