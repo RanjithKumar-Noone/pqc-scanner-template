@@ -1,0 +1,17 @@
+# PQC scanner configuration — edit for your organisation (see README.md).
+# Read by pqc-agent inside .github/workflows/pqc-scan.yml. Contains no secrets.
+
+# Your PQC platform API endpoint (shown in the platform under Integrations → GitHub).
+platformUrl: https://api.example.in
+
+# Repositories this scanner may scan. The agent refuses any job outside this list,
+# even if the platform asks for it. Glob patterns, "owner/repo".
+allowRepos: ["acme/*"]
+
+# Platform job-signing public keys (Ed25519 JWKs), copied from the platform's /agent/v1/keys.
+# The agent only runs job specs signed by one of these keys.
+platformKeys:
+  - { kid: "k1", kty: OKP, crv: Ed25519, x: "REPLACE_WITH_PLATFORM_PUBLIC_KEY" }
+
+# Max repositories scanned at once. Keep equal to strategy.max-parallel in pqc-scan.yml.
+maxParallel: 5
