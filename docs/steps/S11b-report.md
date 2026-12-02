@@ -2,16 +2,16 @@
 - Spec: docs/specs/P2-05-GITHUB-AND-MODE-B.md (§4.4, §5 GH-13); P2-00 (T2, T3, D5)
 - Test IDs: `scripts/check-test-ids.sh docs/specs/P2-05-GITHUB-AND-MODE-B.md --only '^GH-13$'` → `IDs: 1, missing: 0`
 - PR: https://github.com/RanjithKumar-Noone/pqc-scanner-template/pull/1
-- CI run (template-selfcheck, final): https://github.com/RanjithKumar-Noone/pqc-scanner-template/actions/runs/46976530431
-  (push, 5eef8d4) — success; all four GH-13 steps green, `passed: 95, failed: 0`, job took 78 s.
-  Earlier: 46971280280 (allowlist, 92/92), 46962327877 (yq version, 56/56), 46955329672 / 46954837198 / 46954944781 (first version) — all success.
+- CI run (template-selfcheck, final): https://github.com/RanjithKumar-Noone/pqc-scanner-template/actions/runs/46979329943
+  (push, e648b11) — success; all four GH-13 steps green, `passed: 99, failed: 0`, job took 74 s.
+  Earlier: 46976530431 (95/95), 46971280280 (allowlist, 92/92), 46962327877 (yq version, 56/56), 46955329672 / 46954837198 / 46954944781 (first version) — all success.
 - Build (local, 03 Dec 2026, Git Bash + Docker on Windows), all exit 0:
   | Check | Result |
   |---|---|
   | actionlint 1.7.12 (`rhysd/actionlint@sha256:b1934ee5…`) over `.github/workflows/` | 0 findings |
   | shellcheck (from the same image) over `scripts/*.sh`, `scripts/tests/run.sh` | 0 findings (SC2016 disabled file-wide with reason: literal `${{ }}`) |
   | `scripts/template-selfcheck.sh .github/workflows` | OK (2 workflow files); 2 expected WARNINGs for the placeholder agent digest (OQ-1) |
-  | `scripts/tests/run.sh` | passed: 95, failed: 0 — 1 good, 87 must-fail cases (IMAGE 21, SANDBOX 14, ALLOWLIST 10, INJECTION 10, PERMISSIONS 9, PIN 9, CHECKOUT 7, AUDIT 5, TRIGGER 2; 5 of them on a second workflow file), 7 must-pass allowed edits |
+  | `scripts/tests/run.sh` | passed: 99, failed: 0 — 1 good, 88 must-fail cases (IMAGE 21, SANDBOX 14, ALLOWLIST 11, INJECTION 10, PERMISSIONS 9, PIN 9, CHECKOUT 7, AUDIT 5, TRIGGER 2; 5 of them on a second workflow file), 7 must-pass allowed edits, 3 ONLY-filter guards |
   | `scripts/check-test-ids.sh … --only '^GH-13$'` | IDs: 1, missing: 0 |
   The self-check workflow itself was not run locally as a whole (no `act`); its four steps are exactly the commands above.
 - G4 independent review (runbook §1.6, separate read-only session): `pqc-scan.yml` matched §4.4, but the first,
@@ -39,6 +39,10 @@
   `co-audit-wipe`, `co-second-in-plan`, `co-missing-in-scan`). The README now lists the allowed edits per level. Low
   items accepted as is (OQ-13). Not adopted: `--network none` for the scan container — the agent needs the network
   to clone with the reader token and to upload.
+- G4 review 4 (at 01ea552): **verdict — G4 passes apart from OQ-1**; every audit-wipe variant rejected. Low items,
+  fixed here (OQ-14): `ONLY=<regex>` now fails closed (refused when `CI=true`, invalid regex → exit 2, no match →
+  exit 1; guard cases in every full run); the scan job must have exactly one reader-token step; the README now
+  matches the checker on one-of-each steps, `workflow_dispatch` inputs and job `needs`/`outputs`.
 - Deviations from spec (each with ADR link): no ADR needed; the following are recorded in docs/OPEN_QUESTIONS.md:
   - GH-13 injection rule is stricter than the spec: it rejects **any** `${{ }}` inside `run:`, not only `${{ inputs.`.
   - `persist-credentials: false` was added to `actions/checkout` (OQ-8).
@@ -55,19 +59,19 @@
     §4.1 register at the next policy update (spec change across repos — not done in this step).
 - New open questions (docs/OPEN_QUESTIONS.md): OQ-1 placeholder agent image digest (**blocks S11c**), OQ-2 GHCR org name,
   OQ-3 `matrix.job` shape, OQ-4 maxParallel duplication, OQ-5 Dependabot cannot bump the image digest, OQ-6 manifest-flow
-  helper, OQ-7 licence, OQ-8 persist-credentials; from the G4 reviews OQ-9…OQ-13 (all resolved).
+  helper, OQ-7 licence, OQ-8 persist-credentials; from the G4 reviews OQ-9…OQ-14 (all resolved).
 - Known limitations / deferred:
   - `pqc-scan.yml` is not runnable until OQ-1 is resolved; the self-check warns about the all-zero digest.
   - In workflows **other than** `pqc-scan.yml` the container-CLI ban is a word match, so deliberate obfuscation
     (`d\ocker`, a decoded string, a script file) is not caught there; `pqc-scan.yml` itself is fully allowlisted.
   - Running the tests locally on Windows takes ~30 min (yq container + many small processes per case; run it in the
-    background); on CI the job takes ~80 s. Use `ONLY=<regex>` to run a subset locally.
+    background); on CI the job takes ~75 s. Use `ONLY=<regex>` to run a subset locally.
   - A real dispatch, the selftest and GH-14/GH-15 are S11c. GH-01…12 and GH-14…16 belong to pqc-platform.
   - No `supply-chain.yml` (this repo has no packages); making the repo public is a manual step.
 - How to demo it (Git Bash):
   ```bash
   bash scripts/template-selfcheck.sh .github/workflows        # OK (+ placeholder-digest warning)
-  bash scripts/tests/run.sh                                    # passed: 95, failed: 0 (ONLY=<regex> for a subset)
+  bash scripts/tests/run.sh                                    # passed: 99, failed: 0 (ONLY=<regex> for a subset)
   docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
   bash scripts/check-test-ids.sh docs/specs/P2-05-GITHUB-AND-MODE-B.md --only '^GH-13$'
   # Break a rule, e.g. change contents: read → write in pqc-scan.yml, rerun the self-check → PERMISSIONS failure
