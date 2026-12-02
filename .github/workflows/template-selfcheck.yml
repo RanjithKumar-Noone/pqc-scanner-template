@@ -22,7 +22,13 @@ jobs:
         uses: docker://rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 # 1.7.12
         with:
           args: -color
-      - name: GH-13 pin, injection and permission checks
+      - name: GH-13 shellcheck self-check scripts
+        uses: docker://rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 # 1.7.12 (bundles shellcheck)
+        with:
+          entrypoint: shellcheck
+          args: scripts/template-selfcheck.sh scripts/tests/run.sh scripts/check-test-ids.sh
+      # The self-check parses the workflows with yq (mikefarah/yq image pinned by digest in the script).
+      - name: GH-13 pin, injection, permission and sandbox checks
         run: bash scripts/template-selfcheck.sh .github/workflows
       - name: GH-13 self-check negative tests
         run: bash scripts/tests/run.sh
