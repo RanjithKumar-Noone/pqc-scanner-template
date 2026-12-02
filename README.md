@@ -80,15 +80,51 @@ In the platform, open **Integrations → GitHub**. Choose your scanner repo and 
 
 ## Safety properties (checked by `template-selfcheck`)
 
+**`pqc-scan.yml` is checked against an allowlist.** It may contain only its fixed shape. That means only the top-level keys, the two jobs `plan` and `scan`, and exactly these steps (one of each), in this order:
+- `plan` job: checkout, Validate input, plan
+- `scan` job: checkout, reader token, run-once, audit upload
+
+Each job has exactly one checkout, and it is the first step. Each step may have only its own keys, `with:` and `env:` entries. Anything else fails the check, however it is written, including an extra step, an extra `env:` variable, a `shell:` override, or a `git clone`.
+
+The two `docker run` scripts must match their templates exactly. Only these may differ:
+- the image (pinned by digest, the same image in both)
+- the `--tmpfs` size of the `run-once` container
+- an optional `--platform <os/arch>` straight after `--rm`
+
 | Check | Why |
 |---|---|
 | `actionlint` (with shellcheck) passes | The workflow is valid and its scripts are sound |
 | Every `uses:` is pinned to a full 40-character commit SHA | A moved tag cannot change what runs |
-| The agent image is pinned by `@sha256:` digest | The exact image you reviewed is the one that runs |
-| No `${{ … }}` appears inside any `run:` script; inputs go through `env:` | Prevents script injection through workflow inputs |
+| Every container image is pinned by `@sha256:` digest. Outside the two templates, no `run:` script in any workflow may call `docker`, `podman`, `nerdctl` or `buildah` | The exact image you reviewed is the one that runs |
+| No `${{ … }}` in any `run:` script, `with: script:`, or `with:` of a `docker://` step; inputs reach the shell only through the fixed `env:` entries | Prevents script injection through workflow inputs |
 | `permissions` is exactly `contents: read` and `id-token: write`, with no job-level permissions | Least privilege |
+| `on:` is only `workflow_dispatch` | Only the platform's dispatch (or you, by hand) starts a scan; nothing runs on PRs or pushes |
+| `actions/checkout` sets nothing except `persist-credentials: false`, and runs once per job, as its first step | Only this scanner repo is checked out; scanned code is cloned only by the agent with your reader app. A later checkout would clean the workspace and could delete the audit record before it is uploaded |
+| The `run-once` container is exactly the read-only, tmpfs template | Scanned code runs in a locked-down, throwaway container |
+| The audit upload runs after `run-once` with exactly `if: always()`, `path: pqc-audit/` and `retention-days` of at least 30 | You always keep a record of exactly what was sent |
 
-To run the checks locally (Linux, macOS, or Git Bash on Windows):
+**Edits that are allowed** (the self-check still passes):
+
+| Where | You may change |
+|---|---|
+| Top level | `name`, `run-name`, `concurrency`, and the `workflow_dispatch` inputs (not checked: the platform only sends `batch_id`, and the Validate input step still rejects anything that is not a UUID) |
+| Each job (`plan`, `scan`) | `name`, `runs-on` (e.g. self-hosted runners), `timeout-minutes`, `if`, `strategy` (e.g. `max-parallel`, `fail-fast`), `needs`, `outputs` (not checked beyond the key; the scan job needs `needs: plan` and the plan job's `jobs` output to work) |
+| Any step | `name` (keep the `id`s: the plan step needs `id: plan` — checked — and the run-once step reads the token from `id: reader`) |
+| Reader token step | `with:` `app-id`, `private-key`, `owner`, `repositories` (e.g. to restrict the token to some repos) |
+| Audit upload step | `with:` `name`, and `retention-days` (30 or more) |
+| The two `docker run` scripts | the image tag/digest (the same in both), the `run-once` tmpfs size, and an optional `--platform <os/arch>` straight after `--rm` |
+
+Everything else is rejected. That includes:
+- `env:`, `defaults:`, `container:`, `services:` or `concurrency:` on a job
+- `timeout-minutes`, `continue-on-error`, `shell` or `if` on a step (except the audit upload's `if: always()`)
+- any other `with:` entry, such as `if-no-files-found`
+- any other `docker run` option, such as `--memory`
+
+A change like that means changing the template itself, including the allowlist in `scripts/template-selfcheck.sh`.
+
+> `--network none` is not an option for the scan container: the agent needs the network to clone your repos with the reader token and to upload findings. The collector itself never uses the network (trust principle T4); that is guaranteed by the agent, not by this workflow.
+
+The checks parse the workflows as YAML (with [yq](https://github.com/mikefarah/yq), run from a digest-pinned image), so they see the workflow the same way GitHub does. To run them locally you need Docker (Linux, macOS, or Git Bash on Windows). If you have `yq` v4 installed you can use it instead with `PQC_YQ=yq`.
 
 ```bash
 bash scripts/template-selfcheck.sh .github/workflows

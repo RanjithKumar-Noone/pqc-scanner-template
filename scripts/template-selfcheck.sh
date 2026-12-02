@@ -1,120 +1,309 @@
 #!/usr/bin/env bash
 # GH-13 — template self-check (P2-05 §4.4 / §5). actionlint runs separately (template-selfcheck.yml).
 # Usage: scripts/template-selfcheck.sh <workflow-dir>
-# Rules (each failure prints "file:line RULE message"; exit 1 if any):
-#   PIN         every `uses:` pinned to a 40-char commit SHA (docker:// only with @sha256 digest)
-#   IMAGE       every `docker run` names exactly one image, pinned by @sha256:<64 hex>
-#   INJECTION   no ${{ ... }} expression inside any run: script (inputs reach shell via env: only)
-#   PERMISSIONS pqc-scan.yml: top-level permissions exactly contents: read + id-token: write,
-#               no job-level permissions
-# Line-based on purpose (no extra tool); it parses block-style YAML as written in this template.
+#
+# Workflows are parsed as YAML by yq (mikefarah/yq, MIT, image pinned by digest below), so flow
+# mappings, quoted keys, multi-line scalars, tags, comments and anchors are seen as GitHub sees them.
+# Each failure prints "file:line RULE message"; exit 1 if any rule fails.
+#
+# pqc-scan.yml is checked against an ALLOWLIST: it may contain only the fixed §4.4 shape. Every
+# top-level key, job, job key, step, step key, `with:` and `env:` entry must be one of the allowed
+# ones, and the two `docker run` scripts must match their exact templates (only the tmpfs size, the
+# image tag/digest and an optional `--platform` may vary). Anything else fails, however it is written.
+#
+# Rules:
+#   PIN         (all files) every `uses:` pinned to a 40-char commit SHA; docker:// only by @sha256 digest
+#   IMAGE       (all files) job `container:`/`services:` images pinned by @sha256; no container CLI
+#               (docker, podman, nerdctl, buildah) in any run: script except the two pqc-scan templates;
+#               both templates use the same digest-pinned agent image
+#   INJECTION   (all files) no ${{ }} in run:, in `with: script:`, or in a docker:// step's `with:`
+#   CHECKOUT    (all files) actions/checkout (any casing) never gets repository:, token: or ssh-key:
+#               (pqc-scan) exactly one checkout per job, as its first step
+#   PERMISSIONS (pqc-scan) top-level permissions exactly contents: read + id-token: write; none per job
+#   TRIGGER     (pqc-scan) on: exactly workflow_dispatch
+#   SANDBOX     (pqc-scan) exactly one run-once step, matching the read-only/tmpfs template
+#   AUDIT       (pqc-scan) upload-artifact after run-once with if: always(), path pqc-audit/, retention ≥ 30
+#   ALLOWLIST   (pqc-scan) anything outside the fixed shape above
+#
+# Set PQC_YQ to a local mikefarah/yq v4 command to skip Docker (e.g. PQC_YQ=yq).
+# shellcheck disable=SC2016  # yq variables and literal ${{ / $VAR template text, not shell expansions
 set -euo pipefail
+
+YQ_IMAGE=mikefarah/yq@sha256:7834187596ad56fd5a81436114e0b0b9dd54c91bb43946d1f7145b2be5f9c3d2 # 4.54.3
 
 dir="${1:?usage: $0 <workflow-dir>}"
 [[ -d "$dir" ]] || { echo "not a directory: $dir"; exit 2; }
-
 shopt -s nullglob
 files=("$dir"/*.yml "$dir"/*.yaml)
 [[ ${#files[@]} -gt 0 ]] || { echo "$dir: no workflow files"; exit 1; }
-set -f  # no globbing when splitting run: scripts into tokens
 
 fail=0
 report() { echo "$1"; fail=1; }
+b64d() { local s="${1#x}"; [[ -n "$s" ]] && printf '%s' "$s" | base64 -d || true; }
+norm() { printf '%s' "$1" | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//'; }
+in_list() { [[ " $2 " == *" $1 "* ]]; }
 
-# Emit every run: script as one record: "<line>\t<script joined with spaces>".
-run_blocks() {
-  awk '
-    function flush() { if (inblk) { printf "%d\t%s\n", start, buf }; inblk = 0; buf = "" }
-    {
-      line = $0; sub(/\r$/, "", line)
-      if (inblk) {
-        match(line, /^ */); ind = RLENGTH
-        if (line ~ /^[ \t]*$/ || ind > key) { buf = buf " " line; next }
-        flush()
-      }
-      if (match(line, /^ *(- +)?run: */)) {
-        pre = substr(line, 1, RLENGTH); rest = substr(line, RLENGTH + 1)
-        match(pre, /^ *(- +)?/); key = RLENGTH; start = NR
-        if (rest ~ /^[|>][-+0-9]*[ \t]*(#.*)?$/) { inblk = 1; buf = "" }
-        else { printf "%d\t%s\n", NR, rest }
-      }
-    }
-    END { flush() }
-  ' "$1"
+yq_run() {
+  if [[ -n "${PQC_YQ:-}" ]]; then $PQC_YQ "$@"
+  else MSYS_NO_PATHCONV=1 docker run --rm -i "$YQ_IMAGE" "$@"; fi
 }
 
-for f in "${files[@]}"; do
-  # --- PIN ---------------------------------------------------------------
-  while IFS=: read -r ln rest; do
-    ref=$(sed -E 's/^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*//; s/[[:space:]]+#.*$//; s/^["'\'']//; s/["'\'']$//; s/[[:space:]]+$//' <<<"$rest")
-    if [[ "$ref" =~ ^docker:// ]]; then
-      [[ "$ref" =~ ^docker://[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]] \
-        || report "$f:$ln PIN docker:// action not pinned by @sha256 digest: $ref"
-    elif ! [[ "$ref" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[^@[:space:]]+)?@[0-9a-f]{40}$ ]]; then
-      report "$f:$ln PIN action not pinned to a 40-char commit SHA: $ref"
-    fi
-  done < <(grep -nE '^[[:space:]]*(-[[:space:]]+)?uses:' "$f" || true)
+# One TSV record per fact; value fields are "x" + base64 so empty fields never collapse.
+# yq quirks: `if` is a keyword (use ["if"]); comma alternatives must be grouped in ( ) or later ones
+# can be dropped — a missing TOPPERM/ON record fails the check (PARSE).
+EXTRACT='explode(.) | (
+( to_entries | .[] | ["TOPKEY", (.value|line), "-", "x" + (.key|@base64)] ),
+( (.jobs // {}) | to_entries | .[] | .key as $j | .value as $v | (
+  ( $v | to_entries | .[] | ["JOBKEY", (.value|line), $j, "x" + (.key|@base64)] ),
+  ( $v | select(has("uses")) | ["JOBUSES", (.uses|line), $j, "x" + (.uses|to_string|@base64)] ),
+  ( $v | select(has("permissions")) | ["JOBPERM", (.permissions|line), $j, "x"] ),
+  ( $v | select(has("container")) | .container as $c |
+      ["CONTAINER", ($c|line), $j, "x" + (((($c|select(tag=="!!map")|.image) // $c)|to_string)|@base64)] ),
+  ( $v | select(has("services")) | .services[] as $s |
+      ["CONTAINER", ($s|line), $j, "x" + (((($s|select(tag=="!!map")|.image) // $s)|to_string)|@base64)] ),
+  ( ($v.steps // []) | to_entries | .[] | .key as $i | .value as $s | (
+    ( ["STEP", ($s|line), $j, $i,
+       "x" + (($s|keys|join(","))|@base64),
+       "x" + ((($s.uses // "")|to_string)|@base64),
+       "x" + ((($s["if"] // "")|to_string)|@base64),
+       "x" + ((($s.run // "")|to_string)|@base64),
+       "x" + (($s.run|tag)|@base64),
+       "x" + ((($s.id // "")|to_string)|@base64)] ),
+    ( ($s.with // {}) | to_entries | .[] |
+       ["WITH", (.value|line), $j, $i, "x" + (.key|@base64), "x" + ((.value|to_string)|@base64)] ),
+    ( ($s.env // {}) | to_entries | .[] |
+       ["ENV", (.value|line), $j, $i, "x" + (.key|@base64), "x" + ((.value|to_string)|@base64)] )
+  ) )
+) ),
+["TOPPERM", (.permissions|line), "-", "x" + (((.permissions|select(tag=="!!map")|to_entries|sort_by(.key)|map(.key + "=" + (.value|to_string))|join(",")) // ("SCALAR=" + (.permissions|to_string)))|@base64)],
+["ON", (.on|line), "-", "x" + (((.on|select(tag=="!!map")|keys|join(",")) // ("SCALAR=" + (.on|to_string)))|@base64)])'
 
-  # --- IMAGE + INJECTION ------------------------------------------------------
-  while IFS=$'\t' read -r ln script; do
-    if [[ "$script" == *'${{'* ]]; then
-      report "$f:$ln INJECTION \${{ }} expression inside run: (pass values via env: instead)"
-    fi
-    [[ "$script" == *"docker run"* ]] || continue
-    # One segment per `docker run` invocation.
-    rest="$script"
-    while [[ "$rest" == *"docker run"* ]]; do
-      rest="${rest#*docker run}"
-      seg="${rest%%docker run*}"
-      good=0; bad=0
-      for tok in $seg; do
-        case "$tok" in -*|\"*|\'*|\$*|/*|\>*|\<*|\|*|\&*|\;*) continue ;; esac
-        if [[ "$tok" == *@sha256:* || "$tok" == */* ]]; then
-          if [[ "$tok" =~ ^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+@sha256:[0-9a-f]{64}$ ]]; then
-            good=$((good+1))
-            [[ "$tok" =~ @sha256:0{64}$ ]] \
-              && echo "$f:$ln WARNING placeholder all-zero image digest — replace with the published digest before use"
-          else
-            bad=$((bad+1)); report "$f:$ln IMAGE image not pinned by @sha256 digest: $tok"
+IMG='[a-z0-9][a-z0-9._-]*(:[0-9]+)?(/[a-z0-9._-]+)*(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?@sha256:[0-9a-f]{64}'
+IMAGE_RE="^${IMG}\$"
+PLAT='(--platform [a-z0-9/._-]+ )?'
+# The only two container invocations allowed in pqc-scan.yml (whitespace-normalised). Group 2 = image.
+PLAN_RE='^docker run --rm '"$PLAT"'-v "\$PWD/pqc-scanner\.yml:/cfg\.yml:ro" -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN ('"$IMG"') plan --config /cfg\.yml --batch "\$BATCH" >> "\$GITHUB_OUTPUT"$'
+SCAN_RE='^docker run --rm '"$PLAT"'--read-only --tmpfs /work:rw,size=[0-9]+[kmg] -v "\$PWD/pqc-scanner\.yml:/cfg\.yml:ro" -v "\$PWD/pqc-audit:/audit" -e PQC_SCM_TOKEN -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN ('"$IMG"') run-once --config /cfg\.yml --job "\$JOB"$'
+VALIDATE='[[ "$BATCH" =~ ^[0-9a-f-]{36}$ ]] || { echo "invalid batch id"; exit 1; }'
+CLI_RE='(^|[^A-Za-z0-9_-])(docker|podman|nerdctl|buildah)([^A-Za-z0-9_-]|$)'
+
+TOP_KEYS="name run-name on permissions jobs concurrency"
+JOB_KEYS="name runs-on needs if outputs strategy steps timeout-minutes"
+ENV_BATCH='BATCH=${{ inputs.batch_id }}'
+ENV_SCAN='JOB=${{ matrix.job }} PQC_SCM_TOKEN=${{ steps.reader.outputs.token }}'
+
+check_image() { # <file> <line> <image> <what>
+  if [[ "$3" =~ $IMAGE_RE ]]; then
+    [[ "$3" =~ @sha256:0{64}$ ]] \
+      && echo "$1:$2 WARNING placeholder all-zero image digest — replace with the published digest before use"
+    return 0
+  fi
+  report "$1:$2 IMAGE $4 not pinned by @sha256 digest: ${3:-<none>}"
+}
+
+# with:/env: entries of one step as sorted "k=v" (whitespace-normalised); keys of a step's with:
+kv() { local pre="$2|" k out=()
+  local -n ref="$1"
+  for k in "${!ref[@]}"; do [[ "$k" == "$pre"* ]] && out+=("${k#"$pre"}=$(norm "${ref[$k]}")"); done
+  ((${#out[@]})) && printf '%s\n' "${out[@]}" | sort | paste -sd' ' - || true; }
+wkeys() { local pre="$1|" k
+  for k in "${!W[@]}"; do [[ "$k" == "$pre"* ]] && printf '%s\n' "${k#"$pre"}"; done; }
+
+for f in "${files[@]}"; do
+  is_scan=0; [[ "$(basename "$f")" == pqc-scan.yml ]] && is_scan=1
+  if ! recs=$(yq_run -o=tsv "$EXTRACT" < "$f" 2>&1); then
+    report "$f:0 PARSE yq could not parse the workflow: $recs"; continue
+  fi
+  unset S_LINE S_KEYS S_USES S_IF S_RUN S_TAG S_ID W E JOBSTEPS
+  declare -A S_LINE=() S_KEYS=() S_USES=() S_IF=() S_RUN=() S_TAG=() S_ID=() W=() E=() JOBSTEPS=()
+  jobs_seen=""; seen_top=0
+
+  while IFS=$'\t' read -r kind ln job a b c d e g h; do
+    case "$kind" in
+      TOPKEY)
+        k=$(b64d "$a")
+        if (( is_scan )) && ! in_list "$k" "$TOP_KEYS"; then
+          report "$f:$ln ALLOWLIST top-level key '$k' is not allowed in pqc-scan.yml"
+        fi ;;
+      JOBKEY)
+        k=$(b64d "$a")
+        in_list "$job" "$jobs_seen" || jobs_seen="$jobs_seen $job"
+        if (( is_scan )) && ! in_list "$k" "$JOB_KEYS"; then
+          report "$f:$ln ALLOWLIST job '$job' key '$k' is not allowed in pqc-scan.yml"
+        fi ;;
+      JOBUSES)   report "$f:$ln PIN reusable workflow calls are not allowed: $(b64d "$a")" ;;
+      CONTAINER) check_image "$f" "$ln" "$(b64d "$a")" "job container/service image" ;;
+      JOBPERM)   if (( is_scan )); then report "$f:$ln PERMISSIONS job-level permissions are not allowed (job $job)"; fi ;;
+      STEP)
+        id="$job|$a"
+        JOBSTEPS[$job]="${JOBSTEPS[$job]:-} $a"
+        S_LINE[$id]=$ln; S_KEYS[$id]=$(b64d "$b"); S_USES[$id]=$(b64d "$c"); S_IF[$id]=$(b64d "$d")
+        S_RUN[$id]=$(b64d "$e"); S_TAG[$id]=$(b64d "$g"); S_ID[$id]=$(b64d "$h") ;;
+      WITH) W["$job|$a|$(b64d "$b")"]=$(b64d "$c") ;;
+      ENV)
+        # shellcheck disable=SC2034  # E is read through the nameref in kv()
+        E["$job|$a|$(b64d "$b")"]=$(b64d "$c") ;;
+      TOPPERM)
+        seen_top=$((seen_top+1)); perms=$(b64d "$a")
+        if (( is_scan )) && [[ "$perms" != "contents=read,id-token=write" ]]; then
+          report "$f:$ln PERMISSIONS top-level permissions must be exactly contents: read, id-token: write (got: $perms)"
+        fi ;;
+      ON)
+        seen_top=$((seen_top+1)); trig=$(b64d "$a")
+        if (( is_scan )) && [[ "$trig" != workflow_dispatch ]]; then
+          report "$f:$ln TRIGGER on: must be exactly workflow_dispatch (got: $trig)"
+        fi ;;
+    esac
+  done <<<"$recs"
+  (( seen_top == 2 )) || report "$f:0 PARSE incomplete extraction (internal error)"
+
+  plan_img=""; scan_img=""; plan_ln=0; scan_ln=0
+  for job in $jobs_seen; do
+    unset kinds; declare -A kinds=()
+    order=""
+    for i in ${JOBSTEPS[$job]:-}; do
+      id="$job|$i"; ln=${S_LINE[$id]}; uses=${S_USES[$id]}; run=${S_RUN[$id]}; keys=" ${S_KEYS[$id]//,/ } "
+      lower=${uses,,}
+
+      # ---- template-wide rules ----
+      if [[ -n "$uses" ]]; then
+        if [[ "$uses" =~ ^docker:// ]]; then
+          [[ "$uses" =~ ^docker://[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]] \
+            || report "$f:$ln PIN docker:// action not pinned by @sha256 digest: $uses"
+          while IFS= read -r k; do
+            [[ -n "$k" && "${W[$id|$k]}" == *'${{'* ]] && report "$f:$ln INJECTION \${{ }} in with: $k of a docker:// step"
+          done < <(wkeys "$id")
+        elif ! [[ "$uses" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[^@[:space:]]+)?@[0-9a-f]{40}$ ]]; then
+          report "$f:$ln PIN action not pinned to a 40-char commit SHA: $uses"
+        fi
+        if [[ "$lower" == actions/checkout@* ]]; then
+          for k in repository token ssh-key; do
+            [[ -n "${W[$id|$k]:-}" ]] && report "$f:$ln CHECKOUT checkout must not set $k: (only this scanner repo)"
+          done
+        fi
+      fi
+      [[ "${W[$id|script]:-}" == *'${{'* ]] \
+        && report "$f:$ln INJECTION \${{ }} expression inside with: script: (pass values via env: instead)"
+      n=""; cls=""
+      if [[ "$keys" == *" run "* ]]; then
+        [[ "$run" == *'${{'* ]] && report "$f:$ln INJECTION \${{ }} expression inside run: (pass values via env: instead)"
+        n=$(norm "$run")
+        if (( is_scan )) && [[ "${S_TAG[$id]}" == '!!str' ]]; then
+          if [[ "$n" == "$VALIDATE" ]]; then cls=validate
+          elif [[ "$n" =~ $PLAN_RE ]]; then cls=plan; plan_img=${BASH_REMATCH[2]}; plan_ln=$ln
+          elif [[ "$n" =~ $SCAN_RE ]]; then cls=scan; scan_img=${BASH_REMATCH[2]}; scan_ln=$ln
           fi
         fi
-      done
-      if [[ $bad -eq 0 && $good -ne 1 ]]; then
-        report "$f:$ln IMAGE docker run must name exactly one image pinned by @sha256 digest (found $good)"
+        if [[ -z "$cls" && "$n" =~ $CLI_RE ]]; then
+          report "$f:$ln IMAGE container CLI '${BASH_REMATCH[2]}' is only allowed in the two pqc-scan.yml templates"
+        fi
       fi
+      (( is_scan )) || continue
+
+      # ---- pqc-scan.yml allowlist ----
+      if [[ -z "$cls" && -n "$uses" && "$keys" != *" run "* ]]; then
+        case "$lower" in
+          actions/checkout@*)                cls=checkout ;;
+          actions/create-github-app-token@*) cls=reader ;;
+          actions/upload-artifact@*)         cls=upload ;;
+        esac
+      fi
+      if [[ -z "$cls" ]]; then
+        if [[ "$n" == *run-once* ]]; then
+          report "$f:$ln SANDBOX run-once step must match the read-only/tmpfs template exactly"
+        else
+          report "$f:$ln ALLOWLIST step is not one of the allowed pqc-scan.yml steps: ${n:-$uses}"
+        fi
+        continue
+      fi
+      case "$cls" in
+        validate|plan|scan) allowed="name id run env" ;;
+        upload)             allowed="name id uses with if" ;;
+        *)                  allowed="name id uses with" ;;
+      esac
+      for k in $keys; do
+        in_list "$k" "$allowed" || report "$f:$ln ALLOWLIST step key '$k' is not allowed on the $cls step"
+      done
+      envs=$(kv E "$id")
+      case "$cls" in
+        validate|plan) [[ "$envs" == "$ENV_BATCH" ]] || report "$f:$ln ALLOWLIST $cls step env must be exactly $ENV_BATCH (got: ${envs:-none})" ;;
+        scan)          [[ "$envs" == "$ENV_SCAN" ]]  || report "$f:$ln ALLOWLIST scan step env must be exactly $ENV_SCAN (got: ${envs:-none})" ;;
+        *)             [[ -z "$envs" ]] || report "$f:$ln ALLOWLIST $cls step may not set env:" ;;
+      esac
+      if [[ "$cls" == plan && "${S_ID[$id]}" != plan ]]; then report "$f:$ln ALLOWLIST plan step must have id: plan"; fi
+      case "$cls" in
+        checkout)
+          while IFS= read -r k; do
+            [[ -z "$k" ]] && continue
+            if [[ "$k" != persist-credentials || "$(norm "${W[$id|$k]}")" != false ]]; then
+              report "$f:$ln CHECKOUT checkout may only set persist-credentials: false (got $k)"
+            fi
+          done < <(wkeys "$id") ;;
+        reader)
+          while IFS= read -r k; do
+            [[ -z "$k" ]] || in_list "$k" "app-id private-key owner repositories" \
+              || report "$f:$ln ALLOWLIST reader token step may not set $k:"
+          done < <(wkeys "$id") ;;
+        upload)
+          cond=$(norm "${S_IF[$id]}"); path=$(norm "${W[$id|path]:-}"); ret=$(norm "${W[$id|retention-days]:-}")
+          [[ "$cond" == "always()" || "$cond" == '${{ always() }}' ]] \
+            || report "$f:$ln AUDIT audit upload must have exactly if: always() (got: ${cond:-none})"
+          [[ "${path%/}" == pqc-audit ]] || report "$f:$ln AUDIT audit upload path must be pqc-audit/ (got: ${path:-none})"
+          if ! [[ "$ret" =~ ^[0-9]+$ ]] || (( ret < 30 )); then
+            report "$f:$ln AUDIT audit upload retention-days must be at least 30 (got: ${ret:-none})"
+          fi
+          while IFS= read -r k; do
+            [[ -z "$k" ]] || in_list "$k" "name path retention-days" || report "$f:$ln AUDIT audit upload may not set $k:"
+          done < <(wkeys "$id") ;;
+      esac
+      kinds[$cls]=$(( ${kinds[$cls]:-0} + 1 ))
+      order="$order $cls"
     done
-  done < <(run_blocks "$f")
+    (( is_scan )) || continue
+
+    # ---- job structure ----
+    # Exactly one checkout, as the first step: a later checkout's `clean: true` (git clean -ffdx) could
+    # delete pqc-audit/ before the audit upload (G4 review 3).
+    if [[ "$job" == plan || "$job" == scan ]]; then
+      if [[ "${kinds[checkout]:-0}" != 1 || "$order" != " checkout"* ]]; then
+        report "$f:0 CHECKOUT job '$job' must have exactly one actions/checkout, as its first step"
+      fi
+    fi
+    case "$job" in
+      plan)
+        [[ "${kinds[validate]:-0}" == 1 && "${kinds[plan]:-0}" == 1 ]] \
+          || report "$f:0 ALLOWLIST plan job must have exactly one Validate input step and one plan step"
+        [[ "$order" =~ validate.*\ plan ]] || report "$f:0 ALLOWLIST Validate input must run before the plan step" ;;
+      scan)
+        [[ "${kinds[scan]:-0}" == 1 ]] || report "$f:0 SANDBOX scan job must have exactly one run-once step matching the template"
+        [[ "${kinds[upload]:-0}" == 1 ]] || report "$f:0 AUDIT scan job must have exactly one audit upload step"
+        [[ "${kinds[reader]:-0}" == 1 ]] || report "$f:0 ALLOWLIST scan job must have exactly one reader token step"
+        [[ "$order" =~ reader.*\ scan.*\ upload ]] \
+          || report "$f:0 ALLOWLIST scan job order must be: reader token, run-once, audit upload" ;;
+      *) report "$f:0 ALLOWLIST job '$job' is not allowed (only plan and scan)" ;;
+    esac
+    for k in "${!kinds[@]}"; do
+      case "$job:$k" in
+        plan:validate|plan:plan|plan:checkout|scan:checkout|scan:reader|scan:scan|scan:upload) ;;
+        plan:*|scan:*) report "$f:0 ALLOWLIST $k step is not allowed in the $job job" ;;
+      esac
+    done
+  done
+
+  if (( is_scan )); then
+    if ! in_list plan "$jobs_seen" || ! in_list scan "$jobs_seen"; then
+      report "$f:0 ALLOWLIST pqc-scan.yml must have the jobs plan and scan"
+    fi
+    [[ -n "$plan_img" ]] && check_image "$f" "$plan_ln" "$plan_img" "agent image (plan)"
+    [[ -n "$scan_img" ]] && check_image "$f" "$scan_ln" "$scan_img" "agent image (run-once)"
+    if [[ -n "$plan_img" && -n "$scan_img" && "$plan_img" != "$scan_img" ]]; then
+      report "$f:0 IMAGE plan and run-once must use the same agent image"
+    fi
+  fi
 done
 
-# --- PERMISSIONS (pqc-scan.yml only) ---------------------------------------------
-scan="$dir/pqc-scan.yml"
-if [[ ! -f "$scan" ]]; then
-  report "$scan:0 PERMISSIONS pqc-scan.yml not found"
-else
-  while IFS=: read -r ln _; do
-    report "$scan:$ln PERMISSIONS job/step-level permissions are not allowed"
-  done < <(grep -nE '^[[:space:]]+permissions:' "$scan" || true)
-
-  perms=$(awk '
-    { line = $0; sub(/\r$/, "", line); sub(/[ \t]+#.*$/, "", line) }
-    inblk && line ~ /^[^ \t]/ { inblk = 0 }
-    inblk && line ~ /^[ \t]+[A-Za-z-]+:/ {
-      gsub(/[ \t]/, "", line); split(line, kv, ":"); print kv[1] "=" kv[2]; next
-    }
-    line ~ /^permissions:/ {
-      found = 1; v = line; sub(/^permissions:[ \t]*/, "", v)
-      if (v == "") { inblk = 1; next }
-      if (v ~ /^\{.*\}$/) {
-        gsub(/[{} \t]/, "", v); n = split(v, pairs, ",")
-        for (i = 1; i <= n; i++) { split(pairs[i], kv, ":"); print kv[1] "=" kv[2] }
-      } else { print "SCALAR=" v }
-    }
-    END { if (!found) print "MISSING" }
-  ' "$scan" | sort | paste -sd, -)
-  ln=$(grep -nE '^permissions:' "$scan" | head -1 | cut -d: -f1 || true)
-  if [[ "$perms" != "contents=read,id-token=write" ]]; then
-    report "$scan:${ln:-0} PERMISSIONS top-level permissions must be exactly contents: read, id-token: write (got: $perms)"
-  fi
+if ! printf '%s\n' "${files[@]}" | grep -q '/pqc-scan\.yml$'; then
+  report "$dir/pqc-scan.yml:0 ALLOWLIST pqc-scan.yml not found"
 fi
 
 if [[ $fail -eq 0 ]]; then echo "template-selfcheck: OK (${#files[@]} workflow files)"; fi
