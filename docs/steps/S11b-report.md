@@ -1,9 +1,19 @@
 # S11b — pqc-scanner-template (WP-05 §4.4) — completion report
 - Spec: docs/specs/P2-05-GITHUB-AND-MODE-B.md (§4.4, §5 GH-13); P2-00 (T2, T3, D5)
 - Test IDs: `scripts/check-test-ids.sh docs/specs/P2-05-GITHUB-AND-MODE-B.md --only '^GH-13$'` → `IDs: 1, missing: 0`
-- CI run: https://github.com/RanjithKumar-Noone/pqc-scanner-template/actions/runs/46954837198 (push) and
-  https://github.com/RanjithKumar-Noone/pqc-scanner-template/actions/runs/46954944781 (dispatch), both success.
-  Build: actionlint 1.7.12 = 0 findings; `template-selfcheck.sh` = OK; `scripts/tests/run.sh` = 19/19 passed.
+- PR: https://github.com/RanjithKumar-Noone/pqc-scanner-template/pull/1
+- CI run (template-selfcheck, all success):
+  https://github.com/RanjithKumar-Noone/pqc-scanner-template/actions/runs/46955329672 (pull_request, 6f686b5),
+  https://github.com/RanjithKumar-Noone/pqc-scanner-template/actions/runs/46954837198 (push, 11c46f9),
+  https://github.com/RanjithKumar-Noone/pqc-scanner-template/actions/runs/46954944781 (workflow_dispatch, 11c46f9).
+- Build (local re-run 03 Dec 2026, Git Bash + Docker on Windows), all exit 0:
+  | Check | Result |
+  |---|---|
+  | actionlint 1.7.12 (`rhysd/actionlint@sha256:b1934ee5…`, bundles shellcheck) over `.github/workflows/` | 0 findings |
+  | `scripts/template-selfcheck.sh .github/workflows` | OK (2 workflow files); 2 expected WARNINGs for the placeholder agent digest (OQ-1) |
+  | `scripts/tests/run.sh` | passed: 19, failed: 0 (1 good + 18 single-rule mutations: PIN ×5, IMAGE ×4, INJECTION ×3, PERMISSIONS ×6) |
+  | `scripts/check-test-ids.sh … --only '^GH-13$'` | IDs: 1, missing: 0 |
+  The self-check workflow itself was not run locally as a whole (no `act`); its three steps are exactly the commands above.
 - Deviations from spec (each with ADR link): no ADR needed; the following are recorded in docs/OPEN_QUESTIONS.md:
   - GH-13 injection rule is stricter than the spec: it rejects **any** `${{ }}` inside `run:`, not only `${{ inputs.`.
   - `persist-credentials: false` was added to `actions/checkout` (OQ-8).
