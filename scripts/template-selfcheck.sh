@@ -277,6 +277,7 @@ for f in "${files[@]}"; do
       scan)
         [[ "${kinds[scan]:-0}" == 1 ]] || report "$f:0 SANDBOX scan job must have exactly one run-once step matching the template"
         [[ "${kinds[upload]:-0}" == 1 ]] || report "$f:0 AUDIT scan job must have exactly one audit upload step"
+        [[ "${kinds[reader]:-0}" == 1 ]] || report "$f:0 ALLOWLIST scan job must have exactly one reader token step"
         [[ "$order" =~ reader.*\ scan.*\ upload ]] \
           || report "$f:0 ALLOWLIST scan job order must be: reader token, run-once, audit upload" ;;
       *) report "$f:0 ALLOWLIST job '$job' is not allowed (only plan and scan)" ;;
