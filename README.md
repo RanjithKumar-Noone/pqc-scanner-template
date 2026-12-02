@@ -80,7 +80,7 @@ In the platform, open **Integrations → GitHub**. Choose your scanner repo and 
 
 ## Safety properties (checked by `template-selfcheck`)
 
-**`pqc-scan.yml` is checked against an allowlist.** It may contain only its fixed shape. That means only the top-level keys, the two jobs `plan` and `scan`, and these steps, in this order:
+**`pqc-scan.yml` is checked against an allowlist.** It may contain only its fixed shape. That means only the top-level keys, the two jobs `plan` and `scan`, and exactly these steps (one of each), in this order:
 - `plan` job: checkout, Validate input, plan
 - `scan` job: checkout, reader token, run-once, audit upload
 
@@ -107,8 +107,8 @@ The two `docker run` scripts must match their templates exactly. Only these may 
 
 | Where | You may change |
 |---|---|
-| Top level | `name`, `run-name`, `concurrency`, and the `workflow_dispatch` inputs' descriptions |
-| Each job (`plan`, `scan`) | `name`, `runs-on` (e.g. self-hosted runners), `timeout-minutes`, `if`, `strategy` (e.g. `max-parallel`, `fail-fast`) |
+| Top level | `name`, `run-name`, `concurrency`, and the `workflow_dispatch` inputs (not checked: the platform only sends `batch_id`, and the Validate input step still rejects anything that is not a UUID) |
+| Each job (`plan`, `scan`) | `name`, `runs-on` (e.g. self-hosted runners), `timeout-minutes`, `if`, `strategy` (e.g. `max-parallel`, `fail-fast`), `needs`, `outputs` (not checked beyond the key; the scan job needs `needs: plan` and the plan job's `jobs` output to work) |
 | Any step | `name` (keep the `id`s: the plan step needs `id: plan` — checked — and the run-once step reads the token from `id: reader`) |
 | Reader token step | `with:` `app-id`, `private-key`, `owner`, `repositories` (e.g. to restrict the token to some repos) |
 | Audit upload step | `with:` `name`, and `retention-days` (30 or more) |
