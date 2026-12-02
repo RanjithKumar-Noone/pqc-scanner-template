@@ -1,0 +1,100 @@
+# pqc-scanner-template
+
+The template for your **PQC scanner repo** (the PQC platform's "Mode B").
+
+You create one private repo in your GitHub organisation from this template. When someone triggers a scan in the PQC platform, the platform starts the `pqc-scan` workflow in **your** repo. The workflow runs on GitHub Actions runners in **your** organisation. It clones each repo with a read-only GitHub App that **you** create and only you hold. It runs the open-source `pqc-agent` and collector on that code, then uploads the findings to the platform. The findings hold no code.
+
+**The PQC platform never receives your source code and holds no credential that can read it.** The PQC GitHub App has no *Contents* permission, so it cannot read code. The only thing it can do here is start this one workflow.
+
+> **Before first use (template maintainers):** `.github/workflows/pqc-scan.yml` currently references the agent image with a **placeholder all-zero digest**. Replace both occurrences with the published `pqc-agent` image digest. Until then the workflow cannot run, and the self-check prints a warning.
+
+---
+
+## What is in this repo
+
+| File | Purpose |
+|---|---|
+| `.github/workflows/pqc-scan.yml` | The scanner workflow, started by the platform through `workflow_dispatch` |
+| `pqc-scanner.yml` | Your configuration: platform URL, which repos may be scanned, the platform's signing keys |
+| `.github/workflows/template-selfcheck.yml` | Checks that the workflow keeps its safety properties (below). Read-only. You may delete it, but it is a cheap guard for your own edits |
+| `.github/dependabot.yml` | Opens PRs in your repo that bump the pinned actions. You decide whether to merge them |
+
+---
+
+## Set-up (about 15 minutes)
+
+### 1. Create your scanner repo
+1. On this template's GitHub page, click **Use this template → Create a new repository**.
+2. **Owner:** your organisation. **Name:** e.g. `pqc-scanner`. **Visibility:** Private.
+3. Click **Create repository**.
+
+### 2. Edit `pqc-scanner.yml`
+- `platformUrl`: the URL shown in the platform under **Integrations → GitHub**.
+- `allowRepos`: the repos this scanner may scan, e.g. `["your-org/*"]` or a list of specific repos. The agent **refuses** any job outside this list, even when the platform asks for it.
+- `platformKeys`: paste the public keys shown in the platform (they come from `/agent/v1/keys`). The agent runs only job specs signed with one of these keys.
+- `maxParallel`: how many repos are scanned at once. If you change it, also change `max-parallel` in `.github/workflows/pqc-scan.yml` to the same value.
+
+### 3. Create your read-only "reader" GitHub App
+This app is yours: the PQC platform never sees it.
+
+1. Go to **Organisation settings → Developer settings → GitHub Apps → New GitHub App**.
+2. **GitHub App name:** e.g. `your-org-pqc-reader`. **Homepage URL:** your org URL.
+3. **Webhook:** untick **Active**.
+4. **Repository permissions:**
+   - **Contents: Read-only**
+   - **Metadata: Read-only** (this one is mandatory)
+   - Leave every other permission at **No access**.
+5. **Where can this GitHub App be installed?** Choose **Only on this account**.
+6. Click **Create GitHub App**. Note the **App ID** shown at the top of the page.
+7. Under **Private keys**, click **Generate a private key**. A `.pem` file downloads.
+8. In the left menu, click **Install App → Install** next to your organisation. Choose **Only select repositories** and pick the repos to be scanned (or **All repositories**).
+
+### 4. Add the reader app as secrets in the scanner repo
+In your scanner repo, open **Settings → Secrets and variables → Actions → New repository secret** and add:
+- `PQC_READER_APP_ID`: the App ID from step 3.6.
+- `PQC_READER_PRIVATE_KEY`: the full contents of the `.pem` file from step 3.7.
+
+Then delete the `.pem` file from your computer.
+
+### 5. Register the scanner repo and run the selftest
+In the platform, open **Integrations → GitHub**. Choose your scanner repo and click **Run selftest**. The platform starts `pqc-scan` with `mode=selftest`. When the selftest passes, the connection shows **Verified**. If it fails, the platform shows the reason (for example `CLONE_AUTH_FAILED`, meaning the reader app is missing or not installed on that repo) and links to the Actions run.
+
+---
+
+## What this workflow can and cannot do
+
+**It can:**
+- Read this scanner repo, which holds only `pqc-scanner.yml` (`contents: read`).
+- Get a short-lived GitHub OIDC token (`id-token: write`). The platform uses it to confirm that the call comes from *this* workflow in *this* repo, so no platform secret is stored here.
+- Use **your** reader app to clone the repos listed in `allowRepos`, read-only, inside a read-only container. The code stays on the runner and is deleted with it.
+- Upload findings to the platform: algorithm, file path, line and remediation, **never code**.
+
+**It cannot:**
+- Write to any repository, open pull requests, or change settings, secrets or workflows. The workflow token has no such permission, and the reader app is read-only.
+- Run commands chosen by the platform. The agent runs only fixed job types, verifies the platform's signature on every job, and enforces your `allowRepos`.
+- Scan a repo your reader app is not installed on.
+
+**Your record of what was sent:** each scan job uploads an Actions artifact, `pqc-audit-<job>`, kept for 30 days. It is the exact payload sent to the platform, with its sha256 hash. You can compare that hash with what the platform stored.
+
+---
+
+## Safety properties (checked by `template-selfcheck`)
+
+| Check | Why |
+|---|---|
+| `actionlint` (with shellcheck) passes | The workflow is valid and its scripts are sound |
+| Every `uses:` is pinned to a full 40-character commit SHA | A moved tag cannot change what runs |
+| The agent image is pinned by `@sha256:` digest | The exact image you reviewed is the one that runs |
+| No `${{ … }}` appears inside any `run:` script; inputs go through `env:` | Prevents script injection through workflow inputs |
+| `permissions` is exactly `contents: read` and `id-token: write`, with no job-level permissions | Least privilege |
+
+To run the checks locally (Linux, macOS, or Git Bash on Windows):
+
+```bash
+bash scripts/template-selfcheck.sh .github/workflows
+bash scripts/tests/run.sh
+```
+
+## Updating pins
+- **Actions:** merge the Dependabot PRs after review. The self-check confirms that pins stay full SHAs.
+- **Agent image:** Dependabot cannot see the digest inside `docker run`. When a new `pqc-agent` release is announced, replace the `@sha256:…` digest in **both** places in `pqc-scan.yml` with the digest from the release notes, then verify it with `docker buildx imagetools inspect ghcr.io/pqcready-dev/pqc-agent:<version>`.

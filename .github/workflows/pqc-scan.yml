@@ -1,0 +1,88 @@
+# PQC Mode B scanner workflow (P2-05 §4.4).
+# Dispatched by the PQC platform via workflow_dispatch; runs entirely in YOUR GitHub org.
+# Safety properties (enforced by template-selfcheck.yml, GH-13) — do not weaken them:
+#   - permissions exactly contents: read + id-token: write
+#   - every action pinned by commit SHA, the agent image pinned by digest
+#   - inputs reach the shell only through env:, never via ${{ }} inside run:
+#   - only THIS scanner repo is checked out; scanned repos are cloned by pqc-agent with
+#     YOUR read-only reader app token
+name: pqc-scan
+run-name: pqc-${{ inputs.batch_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_id:
+        description: Batch ID issued by the PQC platform (UUID)
+        required: true
+        type: string
+      mode:
+        description: scan or selftest (selftest is driven by a SELFTEST job in the batch)
+        required: false
+        type: choice
+        options: [scan, selftest]
+        default: scan
+
+permissions:
+  contents: read   # only this scanner repo (for pqc-scanner.yml)
+  id-token: write  # GitHub OIDC for platform auth — no stored platform secret
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 — checks out ONLY the scanner repo
+        with:
+          persist-credentials: false
+      - name: Validate input
+        env:
+          BATCH: ${{ inputs.batch_id }}
+        run: '[[ "$BATCH" =~ ^[0-9a-f-]{36}$ ]] || { echo "invalid batch id"; exit 1; }'
+      - id: plan
+        name: Plan
+        env:
+          BATCH: ${{ inputs.batch_id }}
+        # REPLACE the digest below with the published pqc-agent image digest before use (see README).
+        run: >
+          docker run --rm -v "$PWD/pqc-scanner.yml:/cfg.yml:ro"
+          -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          ghcr.io/pqcready-dev/pqc-agent@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          plan --config /cfg.yml --batch "$BATCH" >> "$GITHUB_OUTPUT"
+
+  scan:
+    needs: plan
+    if: needs.plan.outputs.jobs != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 5  # keep equal to maxParallel in pqc-scanner.yml
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: reader
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0 — YOUR OWN read-only app
+        with:
+          app-id: ${{ secrets.PQC_READER_APP_ID }}
+          private-key: ${{ secrets.PQC_READER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+      - name: Scan
+        env:
+          JOB: ${{ matrix.job }}
+          PQC_SCM_TOKEN: ${{ steps.reader.outputs.token }}
+        run: >
+          docker run --rm --read-only --tmpfs /work:rw,size=4g
+          -v "$PWD/pqc-scanner.yml:/cfg.yml:ro" -v "$PWD/pqc-audit:/audit"
+          -e PQC_SCM_TOKEN -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          ghcr.io/pqcready-dev/pqc-agent@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          run-once --config /cfg.yml --job "$JOB"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 — your record of exactly what was sent
+        with:
+          name: pqc-audit-${{ matrix.job }}
+          path: pqc-audit/
+          retention-days: 30

@@ -1,0 +1,8 @@
+# Dependabot opens PRs in YOUR scanner repo to bump the SHA-pinned actions; you review and merge.
+# The pqc-agent image digest inside `docker run` is not visible to Dependabot — bump it by hand (README).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
