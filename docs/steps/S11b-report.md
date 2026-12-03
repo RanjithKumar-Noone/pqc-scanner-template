@@ -74,13 +74,19 @@
     Nine targeted probes (folded `>` login, `shell:`, `continue-on-error:`, `env:` on logout, another secret in the
     login `env:`, the login template in another workflow, plan-only login-after-run, scan-only logout-not-last) all
     rejected. No T1–T7 violation; the OQ 67 deviation and "no ADR" were judged sound. Full `run.sh` not re-run.
-    Open items (not yet fixed):
-    - Should-fix S1: `reg-login-after-run` and `reg-logout-not-last` drop the step in both jobs and re-insert it in
-      one, so the pair rule alone makes them pass (the ordering checks were shown to work by probe); `case_` greps
-      only the rule name. Mutate one job and assert the message.
-    - Should-fix S2: missing negatives — two logouts in one job; `shell:`/`continue-on-error:`/`id:` on the login;
-      `env:` on the logout; another secret in the login `env:`; folded `>` login; login template in another workflow.
-    - Low: L1 on self-hosted runners `~/.docker/config.json` holds the token for the job (left behind if the runner
+    - Should-fix S1 (**fixed** on `docs/s11b-fix-review`): `reg-login-after-run` and `reg-logout-not-last` dropped
+      the step in both jobs and re-inserted it in one, so the pair rule alone made them pass; `case_` grepped only
+      the rule name. Now `case_` takes an optional expected message (fixed string, same line as the rule) and every
+      reg-* case asserts its own; the order cases change one job only, per job: `reg-login-after-run` (plan),
+      `reg-login-after-scan`, `reg-logout-not-last` (scan), `reg-logout-before-plan`. Checked against a copy of the
+      checker with the two ordering checks made no-ops: all four now fail there (before, they would have passed).
+    - Should-fix S2 (**fixed**): new negatives `reg-two-logouts`, `reg-login-shell`, `reg-login-continue`,
+      `reg-login-id`, `reg-login-if`, `reg-logout-env`, `reg-login-other-secret`, `reg-login-folded`,
+      `other-registry-login`, `other-registry-logout` (IMAGE in a second workflow file).
+    - Results: `ONLY='^(reg-|other-registry|ok-no-login|ok-login-renamed)' scripts/tests/run.sh` → passed: 26,
+      failed: 0; shellcheck 0 findings. The full suite now has 124 checks (112 + 12 new cases); its full run is the
+      PR's template-selfcheck CI job.
+    - Low items, still open: L1 on self-hosted runners `~/.docker/config.json` holds the token for the job (left behind if the runner
       dies; matrix jobs sharing HOME can log each other out) — README should say so; L2 the `env:` check joins
       values with spaces (not exploitable; same as `ENV_SCAN`); L3 OQ-2 wrongly says an org move changes the login
       host (`ghcr.io` stays); L4 "10 of 15" above does not match the 13 new cases listed; L5 OQ-15 must be decided
