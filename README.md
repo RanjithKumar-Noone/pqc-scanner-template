@@ -31,6 +31,8 @@ You create one private repo in your GitHub organisation from this template. When
 - `allowRepos`: the repos this scanner may scan, e.g. `["your-org/*"]` or a list of specific repos. The agent **refuses** any job outside this list, even when the platform asks for it.
 - `platformKeys`: paste the public keys shown in the platform (they come from `/agent/v1/keys`). The agent runs only job specs signed with one of these keys.
 - `maxParallel`: how many repos are scanned at once. If you change it, also change `max-parallel` in `.github/workflows/pqc-scan.yml` to the same value.
+- `scm.allowedHosts`: the git hosts the agent may clone from, `["github.com"]` for GitHub.com. The agent refuses a job whose repo is on any other host, so your reader app token is never sent elsewhere. With no host listed, every job fails with `CLONE_HOST_NOT_ALLOWED`.
+- `audit.dir`: leave it at `/audit`. That is where the workflow mounts the `pqc-audit/` folder it uploads as your record; the agent refuses to start a scan if it cannot write there.
 
 ### 3. Create your read-only "reader" GitHub App
 This app is yours: the PQC platform never sees it.
@@ -55,7 +57,7 @@ In your scanner repo, open **Settings → Secrets and variables → Actions → 
 Then delete the `.pem` file from your computer.
 
 ### 4b. Registry secrets (only while the agent image is private)
-The workflow runs the agent image `ghcr.io/ranjithkumar-noone/pqc-agent` (version 0.2.0-rc.4, pinned by digest). While that image is **private**, GitHub's container registry (GHCR) only serves it to a logged-in account that has been given read access to it. Each job therefore has a **Registry login** step before the agent runs, and a **Registry logout** step at the end that always runs.
+The workflow runs the agent image `ghcr.io/ranjithkumar-noone/pqc-agent` (version 0.2.0-rc.5, pinned by digest). While that image is **private**, GitHub's container registry (GHCR) only serves it to a logged-in account that has been given read access to it. Each job therefore has a **Registry login** step before the agent runs, and a **Registry logout** step at the end that always runs.
 
 Add two more repository secrets:
 - `PQC_REGISTRY_USER`: the GitHub username that owns the token below.
@@ -98,6 +100,8 @@ Each job has exactly one checkout, and it is the first step. The Registry login 
 The two `docker run` scripts must match their templates exactly. Only these may differ:
 - the image (pinned by digest, the same image in both)
 - the `--tmpfs` size of the `run-once` container
+
+The `run-once` script starts with `mkdir -m 0777 pqc-audit &&`: the agent runs as an unprivileged user (uid 10001) and must be able to write the audit record into the mounted folder.
 - an optional `--platform <os/arch>` straight after `--rm`
 
 | Check | Why |
