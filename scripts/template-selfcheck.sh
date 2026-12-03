@@ -23,7 +23,8 @@
 #               (pqc-scan) exactly one checkout per job, as its first step
 #   PERMISSIONS (pqc-scan) top-level permissions exactly contents: read + id-token: write; none per job
 #   TRIGGER     (pqc-scan) on: exactly workflow_dispatch
-#   SANDBOX     (pqc-scan) exactly one run-once step, matching the read-only/tmpfs template
+#   SANDBOX     (pqc-scan) exactly one run-once step, matching the read-only/tmpfs template (incl. its
+#               leading `mkdir -m 0777 pqc-audit &&`)
 #   AUDIT       (pqc-scan) upload-artifact after run-once with if: always(), path pqc-audit/, retention ≥ 30
 #   REGISTRY    (pqc-scan) optional GHCR login/logout pair per job (private agent image): login exactly the
 #               LOGIN template with env exactly ENV_LOGIN, before the job's docker run; logout exactly
@@ -87,8 +88,9 @@ IMG='[a-z0-9][a-z0-9._-]*(:[0-9]+)?(/[a-z0-9._-]+)*(:[A-Za-z0-9_][A-Za-z0-9_.-]*
 IMAGE_RE="^${IMG}\$"
 PLAT='(--platform [a-z0-9/._-]+ )?'
 # The only two container invocations allowed in pqc-scan.yml (whitespace-normalised). Group 2 = image.
+# run-once first creates pqc-audit/ with mode 0777: the agent image runs as uid 10001 (agent 0.2.0-rc.5).
 PLAN_RE='^docker run --rm '"$PLAT"'-v "\$PWD/pqc-scanner\.yml:/cfg\.yml:ro" -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN ('"$IMG"') plan --config /cfg\.yml --batch "\$BATCH" >> "\$GITHUB_OUTPUT"$'
-SCAN_RE='^docker run --rm '"$PLAT"'--read-only --tmpfs /work:rw,size=[0-9]+[kmg] -v "\$PWD/pqc-scanner\.yml:/cfg\.yml:ro" -v "\$PWD/pqc-audit:/audit" -e PQC_SCM_TOKEN -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN ('"$IMG"') run-once --config /cfg\.yml --job "\$JOB"$'
+SCAN_RE='^mkdir -m 0777 pqc-audit && docker run --rm '"$PLAT"'--read-only --tmpfs /work:rw,size=[0-9]+[kmg] -v "\$PWD/pqc-scanner\.yml:/cfg\.yml:ro" -v "\$PWD/pqc-audit:/audit" -e PQC_SCM_TOKEN -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN ('"$IMG"') run-once --config /cfg\.yml --job "\$JOB"$'
 VALIDATE='[[ "$BATCH" =~ ^[0-9a-f-]{36}$ ]] || { echo "invalid batch id"; exit 1; }'
 CLI_RE='(^|[^A-Za-z0-9_-])(docker|podman|nerdctl|buildah)([^A-Za-z0-9_-]|$)'
 # The optional registry login/logout steps (private agent image), compared byte for byte (not normalised).
