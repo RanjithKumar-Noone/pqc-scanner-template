@@ -68,6 +68,23 @@
     `scripts/tests/run.sh` → passed: 112, failed: 0 (99 before + 11 registry cases + 2 must-pass).
   - Not verified: the digest against the registry (`docker buildx imagetools inspect` needs a GHCR login) and a real
     dispatch (S11c).
+  - **Independent review of the fix (runbook §1.6, read-only, 04 Dec 2026, at master 4fb7b4f): verdict — passes;
+    every "must" met.** The review covered the §4.4 frozen properties, CLAUDE.md rule 5, the REGISTRY rule and the
+    reg-* tests. Self-check OK with no warnings. `check-test-ids.sh … --only '^GH-13$'` → IDs: 1, missing: 0.
+    Nine targeted probes (folded `>` login, `shell:`, `continue-on-error:`, `env:` on logout, another secret in the
+    login `env:`, the login template in another workflow, plan-only login-after-run, scan-only logout-not-last) all
+    rejected. No T1–T7 violation; the OQ 67 deviation and "no ADR" were judged sound. Full `run.sh` not re-run.
+    Open items (not yet fixed):
+    - Should-fix S1: `reg-login-after-run` and `reg-logout-not-last` drop the step in both jobs and re-insert it in
+      one, so the pair rule alone makes them pass (the ordering checks were shown to work by probe); `case_` greps
+      only the rule name. Mutate one job and assert the message.
+    - Should-fix S2: missing negatives — two logouts in one job; `shell:`/`continue-on-error:`/`id:` on the login;
+      `env:` on the logout; another secret in the login `env:`; folded `>` login; login template in another workflow.
+    - Low: L1 on self-hosted runners `~/.docker/config.json` holds the token for the job (left behind if the runner
+      dies; matrix jobs sharing HOME can log each other out) — README should say so; L2 the `env:` check joins
+      values with spaces (not exploitable; same as `ENV_SCAN`); L3 OQ-2 wrongly says an org move changes the login
+      host (`ghcr.io` stays); L4 "10 of 15" above does not match the 13 new cases listed; L5 OQ-15 must be decided
+      before the first external customer and the README is unclear on who creates and holds the pull PAT.
 - Deviations from spec (each with ADR link): no ADR needed; the following are recorded in docs/OPEN_QUESTIONS.md:
   - GH-13 injection rule is stricter than the spec: it rejects **any** `${{ }}` inside `run:`, not only `${{ inputs.`.
   - `persist-credentials: false` was added to `actions/checkout` (OQ-8).
