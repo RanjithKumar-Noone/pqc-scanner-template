@@ -43,22 +43,24 @@ LOGIN_SED=$(awk '/^      - name: Registry login$/{p=1} p{print} p&&/--password-s
   | sed -e 's/[\\&#]/\\&/g' | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n/\\n/g')
 [[ -n "$LOGIN_SED" ]] || { echo "FAIL setup: no Registry login step in $src"; exit 1; }
 
-# case_ <name> <expected RULE> <sed program applied to pqc-scan.yml>
+# case_ <name> <expected RULE> <sed program applied to pqc-scan.yml> [<expected message text>]
+# With a message, a line must carry both the rule and that text (fixed string), so a case cannot pass on
+# another error of the same rule (S11b fix review, S1).
 case_() {
-  local name="$1" rule="$2" d
+  local name="$1" rule="$2" msg="${4:-}" d
   [[ "$name" =~ ${ONLY:-.} ]] || return 0  # ONLY=<regex> runs a subset of cases
   d=$(mutate "$1" "$3") || { echo "FAIL $name: mutation did not change the workflow"; failed=$((failed+1)); return; }
   if bash "$check" "$d" >"$d/out" 2>&1; then
     echo "FAIL $name: self-check passed, expected $rule"; failed=$((failed+1))
-  elif grep -q " $rule " "$d/out"; then
+  elif grep -F " $rule " "$d/out" | grep -qF -- "$msg"; then
     echo "ok   $name ($rule)"; pass=$((pass+1))
   else
-    echo "FAIL $name: expected $rule, got:"; cat "$d/out"; failed=$((failed+1))
+    echo "FAIL $name: expected $rule${msg:+ with '$msg'}, got:"; cat "$d/out"; failed=$((failed+1))
   fi
 }
 
 # step_ <name> <expected RULE> <YAML lines inserted as the first step(s) of the plan job>
-step_() { case_ "$1" "$2" "0,/^    steps:\$/s##    steps:\\n$3#"; }
+step_() { case_ "$1" "$2" "0,/^    steps:\$/s##    steps:\\n$3#" "${4:-}"; }
 
 # ok_ <name> <sed program> — a pinned/safe variant that must still pass (false-positive guard)
 ok_() {
@@ -195,24 +197,41 @@ case_ al-top-defaults     ALLOWLIST 's#^(jobs:)$#defaults:\n  run:\n    shell: b
 case_ al-extra-job        ALLOWLIST 's#^(  plan:)$#  other:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n\1#'
 case_ al-plan-id          ALLOWLIST 's#^      - id: plan$#      - id: planner#'
 case_ al-second-reader    ALLOWLIST "s#^(      - if: always\\(\\))\$#      - uses: actions/create-github-app-token@$SHA\\n\\1#"  # review 4
-# GH-13 registry: the optional GHCR login/logout pair for a private agent image (fix/S11b-agent-image)
-case_ reg-two-logins        REGISTRY "0,/^      - id: plan\$/s##$LOGIN_SED\\n      - id: plan#"
-case_ reg-login-after-run   REGISTRY "/^      - name: Registry login\$/,/--password-stdin\$/d; 0,/^      - name: Registry logout\$/s##$LOGIN_SED\\n      - name: Registry logout#"
-case_ reg-secret-in-run     INJECTION 's#"\$PQC_REGISTRY_TOKEN" \|#"${{ secrets.PQC_REGISTRY_TOKEN }}" |#'
-case_ reg-login-changed     REGISTRY '0,/docker login ghcr\.io/s##docker login docker.io#'
-case_ reg-login-echo-token  REGISTRY '0,/then echo "PQC_REGISTRY_TOKEN not set/s##then echo "$PQC_REGISTRY_TOKEN not set#'
-case_ reg-extra-env         ALLOWLIST '0,/^(          PQC_REGISTRY_TOKEN: .*)$/s##\1\n          DOCKER_CONFIG: /tmp/x#'
-case_ reg-logout-not-always REGISTRY '0,/^        if: always\(\)$/s##        if: success()#'
-case_ reg-logout-changed    REGISTRY '0,/run: docker logout ghcr\.io$/s##run: docker logout ghcr.io \&\& docker run --rm alpine:3.20 true#'
-case_ reg-no-logout         REGISTRY '/^      - name: Registry logout$/,+2d'
-case_ reg-logout-not-last   REGISTRY '/^      - name: Registry logout$/,+2d; s#^(      - if: always\(\))$#      - name: Registry logout\n        if: always()\n        run: docker logout ghcr.io\n\1#'
-step_ reg-login-action      ALLOWLIST "      - uses: docker/login-action@$SHA\n        with:\n          registry: ghcr.io"
+# GH-13 registry: the optional GHCR login/logout pair for a private agent image (fix/S11b-agent-image).
+# Every case asserts its own message, and the order cases change ONE job only, so the pair rule cannot
+# make them pass (S11b fix review, S1/S2).
+LOGOUT_YML='      - name: Registry logout\n        if: always()\n        run: docker logout ghcr.io'
+PLAN_JOB='/^  plan:$/,/^  scan:$/'
+SCAN_JOB='/^  scan:$/,$'
+case_ reg-two-logins        REGISTRY "0,/^      - id: plan\$/s##$LOGIN_SED\\n      - id: plan#" "job 'plan' may have at most one registry login"
+case_ reg-two-logouts       REGISTRY "0,/^      - name: Registry logout\$/s##$LOGOUT_YML\\n&#" "job 'plan' may have at most one registry login"
+case_ reg-login-after-run   REGISTRY "$PLAN_JOB{/^      - name: Registry login\$/,/--password-stdin\$/d}; 0,/^      - name: Registry logout\$/s##$LOGIN_SED\\n      - name: Registry logout#" "job 'plan': registry login must come before the docker run step"
+case_ reg-login-after-scan  REGISTRY "$SCAN_JOB{/^      - name: Registry login\$/,/--password-stdin\$/d}; s#^(      - if: always\\(\\))\$#$LOGIN_SED\\n\\1#" "job 'scan': registry login must come before the docker run step"
+case_ reg-secret-in-run     INJECTION 's#"\$PQC_REGISTRY_TOKEN" \|#"${{ secrets.PQC_REGISTRY_TOKEN }}" |#' 'expression inside run:'
+case_ reg-login-changed     REGISTRY '0,/docker login ghcr\.io/s##docker login docker.io#' 'registry login step must match its template'
+case_ reg-login-echo-token  REGISTRY '0,/then echo "PQC_REGISTRY_TOKEN not set/s##then echo "$PQC_REGISTRY_TOKEN not set#' 'registry login step must match its template'
+case_ reg-login-folded      REGISTRY '0,/^        run: \|$/s##        run: >#' 'registry login step must match its template'
+case_ reg-extra-env         ALLOWLIST '0,/^(          PQC_REGISTRY_TOKEN: .*)$/s##\1\n          DOCKER_CONFIG: /tmp/x#' 'registry login step env must be exactly'
+case_ reg-login-other-secret ALLOWLIST '0,/secrets\.PQC_REGISTRY_USER/s##secrets.PQC_READER_PRIVATE_KEY#' 'registry login step env must be exactly'
+case_ reg-login-shell       ALLOWLIST '0,/^      - name: Registry login$/s##&\n        shell: sh#' "step key 'shell' is not allowed on the login step"
+case_ reg-login-continue    ALLOWLIST '0,/^      - name: Registry login$/s##&\n        continue-on-error: true#' "step key 'continue-on-error' is not allowed on the login step"
+case_ reg-login-id          ALLOWLIST '0,/^      - name: Registry login$/s##&\n        id: login#' "step key 'id' is not allowed on the login step"
+case_ reg-login-if          ALLOWLIST '0,/^      - name: Registry login$/s##&\n        if: false#' "step key 'if' is not allowed on the login step"
+case_ reg-logout-not-always REGISTRY '0,/^        if: always\(\)$/s##        if: success()#' 'registry logout must have exactly if: always()'
+case_ reg-logout-changed    REGISTRY '0,/run: docker logout ghcr\.io$/s##run: docker logout ghcr.io \&\& docker run --rm alpine:3.20 true#' 'registry logout step must match its template'
+case_ reg-logout-env        ALLOWLIST '0,/^      - name: Registry logout$/s##&\n        env:\n          DOCKER_CONFIG: /tmp/x#' "step key 'env' is not allowed on the logout step"
+case_ reg-no-logout         REGISTRY '/^      - name: Registry logout$/,+2d' 'as a pair (got 1 login, 0 logout)'
+case_ reg-logout-not-last   REGISTRY "$SCAN_JOB{/^      - name: Registry logout\$/,+2d}; s#^(      - if: always\\(\\))\$#$LOGOUT_YML\\n\\1#" "job 'scan': registry logout must be the last step"
+case_ reg-logout-before-plan REGISTRY "$PLAN_JOB{/^      - name: Registry logout\$/,+2d}; 0,/^      - id: plan\$/s##$LOGOUT_YML\\n      - id: plan#" "job 'plan': registry logout must be the last step"
+step_ reg-login-action      ALLOWLIST "      - uses: docker/login-action@$SHA\n        with:\n          registry: ghcr.io" 'step is not one of the allowed pqc-scan.yml steps'
 # Template-wide rules on a second workflow file
 other_ other-pin          PIN       "$OTHER_HEAD"'\n      - uses: actions/setup-node@v4'
 other_ other-docker       IMAGE     "$OTHER_HEAD"'\n      - run: docker run --rm alpine:3.20 true'
 other_ other-injection    INJECTION "$OTHER_HEAD"'\n      - run: echo ${{ github.event.head_commit.message }}'
 other_ other-container    IMAGE     "${OTHER_HEAD%$'\n'*}"'\n    container: alpine:3.20\n    steps:\n      - run: echo hi'
 other_ other-checkout     CHECKOUT  "$OTHER_HEAD"'\n      - uses: actions/checkout@'"$SHA"'\n        with:\n          repository: acme/app'
+other_ other-registry-login  IMAGE  "$OTHER_HEAD"'\n      - env:\n          PQC_REGISTRY_USER: ${{ secrets.PQC_REGISTRY_USER }}\n          PQC_REGISTRY_TOKEN: ${{ secrets.PQC_REGISTRY_TOKEN }}\n        run: |\n          if [ -z "$PQC_REGISTRY_TOKEN" ]; then echo "PQC_REGISTRY_TOKEN not set: pulling the agent image anonymously"; exit 0; fi\n          printf '"'"'%s\\n'"'"' "$PQC_REGISTRY_TOKEN" | docker login ghcr.io -u "$PQC_REGISTRY_USER" --password-stdin'
+other_ other-registry-logout IMAGE  "$OTHER_HEAD"'\n      - if: always()\n        run: docker logout ghcr.io'
 
 # Pinned/safe variants that must pass (OQ-11 false positives and allowed customer edits)
 ok_   ok-platform-option  's#docker run --rm --read-only#docker run --rm --platform linux/amd64 --read-only#'
