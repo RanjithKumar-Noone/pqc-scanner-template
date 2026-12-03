@@ -38,6 +38,11 @@ mutate() { # <name> <sed program> → prints dir, or returns 1 if the mutation c
   echo "$d"
 }
 
+# The real workflow's (first) Registry login step, escaped for use in a sed replacement.
+LOGIN_SED=$(awk '/^      - name: Registry login$/{p=1} p{print} p&&/--password-stdin$/{exit}' "$src" \
+  | sed -e 's/[\\&#]/\\&/g' | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n/\\n/g')
+[[ -n "$LOGIN_SED" ]] || { echo "FAIL setup: no Registry login step in $src"; exit 1; }
+
 # case_ <name> <expected RULE> <sed program applied to pqc-scan.yml>
 case_() {
   local name="$1" rule="$2" d
@@ -103,7 +108,7 @@ case_ pin-reusable-job    PIN  's#^(  plan:)$#  reuse:\n    uses: acme/wf/.githu
 case_ image-tag           IMAGE 's#pqc-agent@sha256:[0-9a-f]{64}#pqc-agent:0.1.0#'
 case_ image-placeholder   IMAGE 's#pqc-agent@sha256:[0-9a-f]{64}#pqc-agent@sha256:<digest>#'
 case_ image-short-digest  IMAGE 's#pqc-agent@sha256:([0-9a-f]{10})[0-9a-f]{54}#pqc-agent@sha256:\1#'
-case_ image-no-registry   IMAGE 's#ghcr.io/pqcready-dev/pqc-agent@sha256:[0-9a-f]{64}#alpine:3.20#'
+case_ image-no-registry   IMAGE 's#ghcr.io/ranjithkumar-noone/pqc-agent@sha256:[0-9a-f]{64}#alpine:3.20#'
 step_ image-arg-decoy     IMAGE "      - run: docker run --rm alpine:3.20 echo ghcr.io/x/y@$DIGEST"  # OQ-9
 step_ image-container-run IMAGE '      - run: docker container run --rm alpine:3.20 true'          # OQ-9
 step_ image-two-spaces    IMAGE '      - run: docker  run --rm alpine:3.20 true'                   # OQ-9
@@ -190,6 +195,18 @@ case_ al-top-defaults     ALLOWLIST 's#^(jobs:)$#defaults:\n  run:\n    shell: b
 case_ al-extra-job        ALLOWLIST 's#^(  plan:)$#  other:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n\1#'
 case_ al-plan-id          ALLOWLIST 's#^      - id: plan$#      - id: planner#'
 case_ al-second-reader    ALLOWLIST "s#^(      - if: always\\(\\))\$#      - uses: actions/create-github-app-token@$SHA\\n\\1#"  # review 4
+# GH-13 registry: the optional GHCR login/logout pair for a private agent image (fix/S11b-agent-image)
+case_ reg-two-logins        REGISTRY "0,/^      - id: plan\$/s##$LOGIN_SED\\n      - id: plan#"
+case_ reg-login-after-run   REGISTRY "/^      - name: Registry login\$/,/--password-stdin\$/d; 0,/^      - name: Registry logout\$/s##$LOGIN_SED\\n      - name: Registry logout#"
+case_ reg-secret-in-run     INJECTION 's#"\$PQC_REGISTRY_TOKEN" \|#"${{ secrets.PQC_REGISTRY_TOKEN }}" |#'
+case_ reg-login-changed     REGISTRY '0,/docker login ghcr\.io/s##docker login docker.io#'
+case_ reg-login-echo-token  REGISTRY '0,/then echo "PQC_REGISTRY_TOKEN not set/s##then echo "$PQC_REGISTRY_TOKEN not set#'
+case_ reg-extra-env         ALLOWLIST '0,/^(          PQC_REGISTRY_TOKEN: .*)$/s##\1\n          DOCKER_CONFIG: /tmp/x#'
+case_ reg-logout-not-always REGISTRY '0,/^        if: always\(\)$/s##        if: success()#'
+case_ reg-logout-changed    REGISTRY '0,/run: docker logout ghcr\.io$/s##run: docker logout ghcr.io \&\& docker run --rm alpine:3.20 true#'
+case_ reg-no-logout         REGISTRY '/^      - name: Registry logout$/,+2d'
+case_ reg-logout-not-last   REGISTRY '/^      - name: Registry logout$/,+2d; s#^(      - if: always\(\))$#      - name: Registry logout\n        if: always()\n        run: docker logout ghcr.io\n\1#'
+step_ reg-login-action      ALLOWLIST "      - uses: docker/login-action@$SHA\n        with:\n          registry: ghcr.io"
 # Template-wide rules on a second workflow file
 other_ other-pin          PIN       "$OTHER_HEAD"'\n      - uses: actions/setup-node@v4'
 other_ other-docker       IMAGE     "$OTHER_HEAD"'\n      - run: docker run --rm alpine:3.20 true'
@@ -205,6 +222,8 @@ ok_   ok-tmpfs-size       's#size=4g#size=16g#'
 ok_   ok-retention-90     's#retention-days: 30#retention-days: 90#'
 ok_   ok-self-hosted      's#runs-on: ubuntu-latest#runs-on: [self-hosted, linux]#'
 ok_   ok-max-parallel     's#max-parallel: 5 #max-parallel: 10 #'
+ok_   ok-no-login         '/^      - name: Registry login$/,/--password-stdin$/d; /^      - name: Registry logout$/,+2d'  # public image
+ok_   ok-login-renamed    's#name: Registry login#name: GHCR login#; s#name: Registry logout#name: GHCR logout#'
 
 # Guards for the ONLY filter itself (run only in a full run; the child runs never recurse into these).
 only_guard() { # <name> <expected exit> <expected text> <env assignments...>

@@ -6,6 +6,7 @@
 #   - inputs reach the shell only through env:, never via ${{ }} inside run:
 #   - only THIS scanner repo is checked out; scanned repos are cloned by pqc-agent with
 #     YOUR read-only reader app token
+#   - the optional Registry login/logout pair only logs in to ghcr.io to pull the agent image
 name: pqc-scan
 run-name: pqc-${{ inputs.batch_id }}
 
@@ -40,16 +41,27 @@ jobs:
         env:
           BATCH: ${{ inputs.batch_id }}
         run: '[[ "$BATCH" =~ ^[0-9a-f-]{36}$ ]] || { echo "invalid batch id"; exit 1; }'
+      # Only while the agent image is private: secrets unset = anonymous pull (see README).
+      - name: Registry login
+        env:
+          PQC_REGISTRY_USER: ${{ secrets.PQC_REGISTRY_USER }}
+          PQC_REGISTRY_TOKEN: ${{ secrets.PQC_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$PQC_REGISTRY_TOKEN" ]; then echo "PQC_REGISTRY_TOKEN not set: pulling the agent image anonymously"; exit 0; fi
+          printf '%s\n' "$PQC_REGISTRY_TOKEN" | docker login ghcr.io -u "$PQC_REGISTRY_USER" --password-stdin
       - id: plan
         name: Plan
         env:
           BATCH: ${{ inputs.batch_id }}
-        # REPLACE the digest below with the published pqc-agent image digest before use (see README).
+        # pqc-agent 0.2.0-rc.4 — keep the digest the same in both jobs (see README, "Updating pins").
         run: >
           docker run --rm -v "$PWD/pqc-scanner.yml:/cfg.yml:ro"
           -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN
-          ghcr.io/pqcready-dev/pqc-agent@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          ghcr.io/ranjithkumar-noone/pqc-agent@sha256:43246144e8df10382e21b1f2c9de000f313527c5e688b11f086c7ee714ddfb4d
           plan --config /cfg.yml --batch "$BATCH" >> "$GITHUB_OUTPUT"
+      - name: Registry logout
+        if: always()
+        run: docker logout ghcr.io
 
   scan:
     needs: plan
@@ -70,15 +82,23 @@ jobs:
           app-id: ${{ secrets.PQC_READER_APP_ID }}
           private-key: ${{ secrets.PQC_READER_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
+      - name: Registry login
+        env:
+          PQC_REGISTRY_USER: ${{ secrets.PQC_REGISTRY_USER }}
+          PQC_REGISTRY_TOKEN: ${{ secrets.PQC_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$PQC_REGISTRY_TOKEN" ]; then echo "PQC_REGISTRY_TOKEN not set: pulling the agent image anonymously"; exit 0; fi
+          printf '%s\n' "$PQC_REGISTRY_TOKEN" | docker login ghcr.io -u "$PQC_REGISTRY_USER" --password-stdin
       - name: Scan
         env:
           JOB: ${{ matrix.job }}
           PQC_SCM_TOKEN: ${{ steps.reader.outputs.token }}
+        # pqc-agent 0.2.0-rc.4 — the same digest as the plan job.
         run: >
           docker run --rm --read-only --tmpfs /work:rw,size=4g
           -v "$PWD/pqc-scanner.yml:/cfg.yml:ro" -v "$PWD/pqc-audit:/audit"
           -e PQC_SCM_TOKEN -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN
-          ghcr.io/pqcready-dev/pqc-agent@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          ghcr.io/ranjithkumar-noone/pqc-agent@sha256:43246144e8df10382e21b1f2c9de000f313527c5e688b11f086c7ee714ddfb4d
           run-once --config /cfg.yml --job "$JOB"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 — your record of exactly what was sent
@@ -86,3 +106,6 @@ jobs:
           name: pqc-audit-${{ matrix.job }}
           path: pqc-audit/
           retention-days: 30
+      - name: Registry logout
+        if: always()
+        run: docker logout ghcr.io

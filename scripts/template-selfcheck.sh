@@ -9,13 +9,15 @@
 # pqc-scan.yml is checked against an ALLOWLIST: it may contain only the fixed §4.4 shape. Every
 # top-level key, job, job key, step, step key, `with:` and `env:` entry must be one of the allowed
 # ones, and the two `docker run` scripts must match their exact templates (only the tmpfs size, the
-# image tag/digest and an optional `--platform` may vary). Anything else fails, however it is written.
+# image tag/digest and an optional `--platform` may vary), as must the optional registry login/logout
+# steps (byte for byte). Anything else fails, however it is written.
 #
 # Rules:
 #   PIN         (all files) every `uses:` pinned to a 40-char commit SHA; docker:// only by @sha256 digest
 #   IMAGE       (all files) job `container:`/`services:` images pinned by @sha256; no container CLI
-#               (docker, podman, nerdctl, buildah) in any run: script except the two pqc-scan templates;
-#               both templates use the same digest-pinned agent image
+#               (docker, podman, nerdctl, buildah) in any run: script except the pqc-scan templates (the
+#               two docker run scripts, registry login/logout); both docker run templates use the same
+#               digest-pinned agent image
 #   INJECTION   (all files) no ${{ }} in run:, in `with: script:`, or in a docker:// step's `with:`
 #   CHECKOUT    (all files) actions/checkout (any casing) never gets repository:, token: or ssh-key:
 #               (pqc-scan) exactly one checkout per job, as its first step
@@ -23,6 +25,9 @@
 #   TRIGGER     (pqc-scan) on: exactly workflow_dispatch
 #   SANDBOX     (pqc-scan) exactly one run-once step, matching the read-only/tmpfs template
 #   AUDIT       (pqc-scan) upload-artifact after run-once with if: always(), path pqc-audit/, retention ≥ 30
+#   REGISTRY    (pqc-scan) optional GHCR login/logout pair per job (private agent image): login exactly the
+#               LOGIN template with env exactly ENV_LOGIN, before the job's docker run; logout exactly
+#               `docker logout ghcr.io` with if: always(), as the job's last step; at most one of each
 #   ALLOWLIST   (pqc-scan) anything outside the fixed shape above
 #
 # Set PQC_YQ to a local mikefarah/yq v4 command to skip Docker (e.g. PQC_YQ=yq).
@@ -86,18 +91,24 @@ PLAN_RE='^docker run --rm '"$PLAT"'-v "\$PWD/pqc-scanner\.yml:/cfg\.yml:ro" -e A
 SCAN_RE='^docker run --rm '"$PLAT"'--read-only --tmpfs /work:rw,size=[0-9]+[kmg] -v "\$PWD/pqc-scanner\.yml:/cfg\.yml:ro" -v "\$PWD/pqc-audit:/audit" -e PQC_SCM_TOKEN -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN ('"$IMG"') run-once --config /cfg\.yml --job "\$JOB"$'
 VALIDATE='[[ "$BATCH" =~ ^[0-9a-f-]{36}$ ]] || { echo "invalid batch id"; exit 1; }'
 CLI_RE='(^|[^A-Za-z0-9_-])(docker|podman|nerdctl|buildah)([^A-Za-z0-9_-]|$)'
+# The optional registry login/logout steps (private agent image), compared byte for byte (not normalised).
+# The token reaches docker only through stdin; an empty secret means an anonymous pull.
+LOGIN=$(cat <<'EOF'
+if [ -z "$PQC_REGISTRY_TOKEN" ]; then echo "PQC_REGISTRY_TOKEN not set: pulling the agent image anonymously"; exit 0; fi
+printf '%s\n' "$PQC_REGISTRY_TOKEN" | docker login ghcr.io -u "$PQC_REGISTRY_USER" --password-stdin
+EOF
+)
+LOGOUT='docker logout ghcr.io'
+REG_RE='(^|[^A-Za-z0-9_-])docker[[:space:]]+(login|logout)([^A-Za-z0-9_-]|$)'
 
 TOP_KEYS="name run-name on permissions jobs concurrency"
 JOB_KEYS="name runs-on needs if outputs strategy steps timeout-minutes"
 ENV_BATCH='BATCH=${{ inputs.batch_id }}'
 ENV_SCAN='JOB=${{ matrix.job }} PQC_SCM_TOKEN=${{ steps.reader.outputs.token }}'
+ENV_LOGIN='PQC_REGISTRY_TOKEN=${{ secrets.PQC_REGISTRY_TOKEN }} PQC_REGISTRY_USER=${{ secrets.PQC_REGISTRY_USER }}'
 
 check_image() { # <file> <line> <image> <what>
-  if [[ "$3" =~ $IMAGE_RE ]]; then
-    [[ "$3" =~ @sha256:0{64}$ ]] \
-      && echo "$1:$2 WARNING placeholder all-zero image digest — replace with the published digest before use"
-    return 0
-  fi
+  [[ "$3" =~ $IMAGE_RE ]] && return 0
   report "$1:$2 IMAGE $4 not pinned by @sha256 digest: ${3:-<none>}"
 }
 
@@ -192,6 +203,8 @@ for f in "${files[@]}"; do
           if [[ "$n" == "$VALIDATE" ]]; then cls=validate
           elif [[ "$n" =~ $PLAN_RE ]]; then cls=plan; plan_img=${BASH_REMATCH[2]}; plan_ln=$ln
           elif [[ "$n" =~ $SCAN_RE ]]; then cls=scan; scan_img=${BASH_REMATCH[2]}; scan_ln=$ln
+          elif [[ "$run" == "$LOGIN" ]]; then cls=login
+          elif [[ "$run" == "$LOGOUT" ]]; then cls=logout
           fi
         fi
         if [[ -z "$cls" && "$n" =~ $CLI_RE ]]; then
@@ -211,6 +224,8 @@ for f in "${files[@]}"; do
       if [[ -z "$cls" ]]; then
         if [[ "$n" == *run-once* ]]; then
           report "$f:$ln SANDBOX run-once step must match the read-only/tmpfs template exactly"
+        elif [[ "$n" =~ $REG_RE ]]; then
+          report "$f:$ln REGISTRY registry ${BASH_REMATCH[2]} step must match its template exactly (see README)"
         else
           report "$f:$ln ALLOWLIST step is not one of the allowed pqc-scan.yml steps: ${n:-$uses}"
         fi
@@ -218,6 +233,8 @@ for f in "${files[@]}"; do
       fi
       case "$cls" in
         validate|plan|scan) allowed="name id run env" ;;
+        login)              allowed="name run env" ;;
+        logout)             allowed="name run if" ;;
         upload)             allowed="name id uses with if" ;;
         *)                  allowed="name id uses with" ;;
       esac
@@ -228,6 +245,7 @@ for f in "${files[@]}"; do
       case "$cls" in
         validate|plan) [[ "$envs" == "$ENV_BATCH" ]] || report "$f:$ln ALLOWLIST $cls step env must be exactly $ENV_BATCH (got: ${envs:-none})" ;;
         scan)          [[ "$envs" == "$ENV_SCAN" ]]  || report "$f:$ln ALLOWLIST scan step env must be exactly $ENV_SCAN (got: ${envs:-none})" ;;
+        login)         [[ "$envs" == "$ENV_LOGIN" ]] || report "$f:$ln ALLOWLIST registry login step env must be exactly $ENV_LOGIN (got: ${envs:-none})" ;;
         *)             [[ -z "$envs" ]] || report "$f:$ln ALLOWLIST $cls step may not set env:" ;;
       esac
       if [[ "$cls" == plan && "${S_ID[$id]}" != plan ]]; then report "$f:$ln ALLOWLIST plan step must have id: plan"; fi
@@ -255,6 +273,10 @@ for f in "${files[@]}"; do
           while IFS= read -r k; do
             [[ -z "$k" ]] || in_list "$k" "name path retention-days" || report "$f:$ln AUDIT audit upload may not set $k:"
           done < <(wkeys "$id") ;;
+        logout)
+          cond=$(norm "${S_IF[$id]}")
+          [[ "$cond" == "always()" || "$cond" == '${{ always() }}' ]] \
+            || report "$f:$ln REGISTRY registry logout must have exactly if: always() (got: ${cond:-none})" ;;
       esac
       kinds[$cls]=$(( ${kinds[$cls]:-0} + 1 ))
       order="$order $cls"
@@ -282,9 +304,24 @@ for f in "${files[@]}"; do
           || report "$f:0 ALLOWLIST scan job order must be: reader token, run-once, audit upload" ;;
       *) report "$f:0 ALLOWLIST job '$job' is not allowed (only plan and scan)" ;;
     esac
+    # Registry login/logout: optional (public image), but then one of each, login before the job's
+    # docker run and logout as the last step, so the credential never outlives the job on the runner.
+    if [[ "$job" == plan || "$job" == scan ]]; then
+      nin=${kinds[login]:-0}; nout=${kinds[logout]:-0}
+      re_before=" login( [a-z]+)* ${job}( |\$)"
+      if (( nin > 1 || nout > 1 )); then
+        report "$f:0 REGISTRY job '$job' may have at most one registry login and one registry logout step"
+      elif (( nin != nout )); then
+        report "$f:0 REGISTRY job '$job' must have registry login and logout as a pair (got $nin login, $nout logout)"
+      elif (( nin == 1 )); then
+        [[ "$order" =~ $re_before ]] || report "$f:0 REGISTRY job '$job': registry login must come before the docker run step"
+        [[ "$order" == *" logout" ]] || report "$f:0 REGISTRY job '$job': registry logout must be the last step"
+      fi
+    fi
     for k in "${!kinds[@]}"; do
       case "$job:$k" in
         plan:validate|plan:plan|plan:checkout|scan:checkout|scan:reader|scan:scan|scan:upload) ;;
+        plan:login|plan:logout|scan:login|scan:logout) ;;
         plan:*|scan:*) report "$f:0 ALLOWLIST $k step is not allowed in the $job job" ;;
       esac
     done
