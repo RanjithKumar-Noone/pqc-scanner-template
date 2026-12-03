@@ -43,6 +43,31 @@
   fixed here (OQ-14): `ONLY=<regex>` now fails closed (refused when `CI=true`, invalid regex → exit 2, no match →
   exit 1; guard cases in every full run); the scan job must have exactly one reader-token step; the README now
   matches the checker on one-of-each steps, `workflow_dispatch` inputs and job `needs`/`outputs`.
+- **Follow-up fix `fix/S11b-agent-image` (03 Dec 2026): real, private agent image — closes OQ-1 and OQ-2.**
+  - Both jobs now run `ghcr.io/ranjithkumar-noone/pqc-agent@sha256:43246144e8df10382e21b1f2c9de000f313527c5e688b11f086c7ee714ddfb4d`
+    (0.2.0-rc.4). The version is a YAML comment on the line above each `run: >`: a trailing `# 0.2.0-rc.4` on the
+    image line would sit inside the folded scalar and become part of the docker command.
+  - The image is private (pqc-collector OQ 67), so each job has an optional **Registry login** step before its
+    `docker run` and a **Registry logout** step (`if: always()`) as its last step. The login is a plain `run:`:
+    secrets `PQC_REGISTRY_USER`/`PQC_REGISTRY_TOKEN` reach it only through `env:`, the token goes to
+    `docker login ghcr.io --password-stdin` through stdin, and an empty token skips the step (anonymous pull).
+  - **Deviation from OQ 67's suggestion** (`permissions: packages: read` + `docker/login-action` + `GITHUB_TOKEN`):
+    `permissions` is a frozen §4.4 property, a third-party action was not wanted, and a customer org's
+    `GITHUB_TOKEN` cannot read a private package of another account. No frozen §4.4 property changes (permissions,
+    SHA pins, env-only inputs, single checkout), so no ADR. Per-customer pull credentials are OQ-15.
+  - Self-check: new rule **REGISTRY** — login/logout scripts must match their templates byte for byte, login `env:`
+    exactly the two secrets, logout exactly `if: always()`, at most one of each per job, as a pair, login before the
+    job's `docker run`, logout last. Both steps stay optional (public image). The all-zero-digest WARNING is gone.
+  - Tests first (`scripts/tests/run.sh`, `# GH-13 registry`): run against the old checker they failed (10 of 15).
+    New cases: `reg-two-logins`, `reg-login-after-run`, `reg-secret-in-run` (INJECTION), `reg-login-changed`,
+    `reg-login-echo-token`, `reg-extra-env` (ALLOWLIST), `reg-logout-not-always`, `reg-logout-changed`,
+    `reg-no-logout`, `reg-logout-not-last`, `reg-login-action` (ALLOWLIST, a pinned `docker/login-action`);
+    must-pass `ok-no-login` (pair removed) and `ok-login-renamed`.
+  - Results (local, Git Bash + Docker): self-check OK (2 workflow files), **no warnings**; actionlint 0 findings;
+    shellcheck 0 findings; `check-test-ids.sh … --only '^GH-13$'` → IDs: 1, missing: 0;
+    `scripts/tests/run.sh` → passed: 112, failed: 0 (99 before + 11 registry cases + 2 must-pass).
+  - Not verified: the digest against the registry (`docker buildx imagetools inspect` needs a GHCR login) and a real
+    dispatch (S11c).
 - Deviations from spec (each with ADR link): no ADR needed; the following are recorded in docs/OPEN_QUESTIONS.md:
   - GH-13 injection rule is stricter than the spec: it rejects **any** `${{ }}` inside `run:`, not only `${{ inputs.`.
   - `persist-credentials: false` was added to `actions/checkout` (OQ-8).
@@ -59,9 +84,10 @@
     §4.1 register at the next policy update (spec change across repos — not done in this step).
 - New open questions (docs/OPEN_QUESTIONS.md): OQ-1 placeholder agent image digest (**blocks S11c**), OQ-2 GHCR org name,
   OQ-3 `matrix.job` shape, OQ-4 maxParallel duplication, OQ-5 Dependabot cannot bump the image digest, OQ-6 manifest-flow
-  helper, OQ-7 licence, OQ-8 persist-credentials; from the G4 reviews OQ-9…OQ-14 (all resolved).
+  helper, OQ-7 licence, OQ-8 persist-credentials; from the G4 reviews OQ-9…OQ-14 (all resolved). OQ-1 and OQ-2
+  resolved by fix/S11b-agent-image, which adds OQ-15 (per-customer pull credentials).
 - Known limitations / deferred:
-  - `pqc-scan.yml` is not runnable until OQ-1 is resolved; the self-check warns about the all-zero digest.
+  - While `pqc-agent` is private, every scanner repo needs a `read:packages` pull token (OQ-15, open).
   - In workflows **other than** `pqc-scan.yml` the container-CLI ban is a word match, so deliberate obfuscation
     (`d\ocker`, a decoded string, a script file) is not caught there; `pqc-scan.yml` itself is fully allowlisted.
   - Running the tests locally on Windows takes ~30 min (yq container + many small processes per case; run it in the
@@ -70,8 +96,8 @@
   - No `supply-chain.yml` (this repo has no packages); making the repo public is a manual step.
 - How to demo it (Git Bash):
   ```bash
-  bash scripts/template-selfcheck.sh .github/workflows        # OK (+ placeholder-digest warning)
-  bash scripts/tests/run.sh                                    # passed: 99, failed: 0 (ONLY=<regex> for a subset)
+  bash scripts/template-selfcheck.sh .github/workflows        # OK
+  bash scripts/tests/run.sh                                    # passed: 112, failed: 0 (ONLY=<regex> for a subset)
   docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
   bash scripts/check-test-ids.sh docs/specs/P2-05-GITHUB-AND-MODE-B.md --only '^GH-13$'
   # Break a rule, e.g. change contents: read → write in pqc-scan.yml, rerun the self-check → PERMISSIONS failure
