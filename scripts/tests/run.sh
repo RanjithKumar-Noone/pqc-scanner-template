@@ -176,6 +176,11 @@ case_ sb-var-run-mount    SANDBOX 's#-v "\$PWD/pqc-audit:/audit"#-v "$PWD/pqc-au
 case_ sb-seccomp          SANDBOX 's#docker run --rm --read-only#docker run --rm --security-opt seccomp=unconfined --read-only#'
 case_ sb-device           SANDBOX 's#docker run --rm --read-only#docker run --rm --device /dev/fuse --read-only#'
 case_ sb-quoted-run-once  SANDBOX 's#run-once --config#"run-once" --config#'
+# agent 0.2.0-rc.5: the run-once script first creates pqc-audit/ writable for the image's uid 10001
+case_ sb-no-audit-mkdir   SANDBOX '/^          mkdir -m 0777 pqc-audit &&$/d'
+case_ sb-mkdir-other-dir  SANDBOX 's#mkdir -m 0777 pqc-audit &&#mkdir -m 0777 /tmp/x \&\&#'
+case_ sb-mkdir-extra-cmd  SANDBOX 's#mkdir -m 0777 pqc-audit &&#mkdir -m 0777 pqc-audit \&\& chmod -R 0777 / \&\&#'
+case_ sb-mkdir-or         SANDBOX 's#mkdir -m 0777 pqc-audit &&#mkdir -m 0777 pqc-audit ||#'
 # AUDIT
 case_ audit-always-false  AUDIT 's#^      - if: always\(\)$#      - if: always() \&\& false#'
 case_ audit-retention-1   AUDIT 's#retention-days: 30#retention-days: 1#'
