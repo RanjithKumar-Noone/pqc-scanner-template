@@ -53,11 +53,11 @@ jobs:
         name: Plan
         env:
           BATCH: ${{ inputs.batch_id }}
-        # pqc-agent 0.2.0-rc.4 — keep the digest the same in both jobs (see README, "Updating pins").
+        # pqc-agent 0.2.0-rc.5 — keep the digest the same in both jobs (see README, "Updating pins").
         run: >
           docker run --rm -v "$PWD/pqc-scanner.yml:/cfg.yml:ro"
           -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN
-          ghcr.io/ranjithkumar-noone/pqc-agent@sha256:43246144e8df10382e21b1f2c9de000f313527c5e688b11f086c7ee714ddfb4d
+          ghcr.io/ranjithkumar-noone/pqc-agent@sha256:2712c71f39614f361611aa12f85000c84c6ebb9617ecf26f3305e1290daae178
           plan --config /cfg.yml --batch "$BATCH" >> "$GITHUB_OUTPUT"
       - name: Registry logout
         if: always()
@@ -93,12 +93,14 @@ jobs:
         env:
           JOB: ${{ matrix.job }}
           PQC_SCM_TOKEN: ${{ steps.reader.outputs.token }}
-        # pqc-agent 0.2.0-rc.4 — the same digest as the plan job.
+        # pqc-agent 0.2.0-rc.5 — the same digest as the plan job. pqc-audit/ is created writable first: the
+        # agent runs as uid 10001 and writes the audit record to /audit (audit.dir in pqc-scanner.yml).
         run: >
+          mkdir -m 0777 pqc-audit &&
           docker run --rm --read-only --tmpfs /work:rw,size=4g
           -v "$PWD/pqc-scanner.yml:/cfg.yml:ro" -v "$PWD/pqc-audit:/audit"
           -e PQC_SCM_TOKEN -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN
-          ghcr.io/ranjithkumar-noone/pqc-agent@sha256:43246144e8df10382e21b1f2c9de000f313527c5e688b11f086c7ee714ddfb4d
+          ghcr.io/ranjithkumar-noone/pqc-agent@sha256:2712c71f39614f361611aa12f85000c84c6ebb9617ecf26f3305e1290daae178
           run-once --config /cfg.yml --job "$JOB"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 — your record of exactly what was sent

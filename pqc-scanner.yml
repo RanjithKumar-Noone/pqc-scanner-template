@@ -15,3 +15,13 @@ platformKeys:
 
 # Max repositories scanned at once. Keep equal to strategy.max-parallel in pqc-scan.yml.
 maxParallel: 5
+
+# Git hosts the agent may clone from (https only). The agent refuses any other host,
+# so the reader app token is never sent anywhere else. Default: none.
+scm:
+  allowedHosts: ["github.com"]
+
+# Where the agent writes its record of every upload: the pqc-audit/ folder that
+# pqc-scan.yml mounts at /audit and uploads as an Actions artifact. Do not change.
+audit:
+  dir: /audit
