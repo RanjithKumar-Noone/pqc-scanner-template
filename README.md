@@ -57,7 +57,7 @@ In your scanner repo, open **Settings → Secrets and variables → Actions → 
 Then delete the `.pem` file from your computer.
 
 ### 4b. Registry secrets (only while the agent image is private)
-The workflow runs the agent image `ghcr.io/ranjithkumar-noone/pqc-agent` (version 0.2.0-rc.5, pinned by digest). While that image is **private**, GitHub's container registry (GHCR) only serves it to a logged-in account that has been given read access to it. Each job therefore has a **Registry login** step before the agent runs, and a **Registry logout** step at the end that always runs.
+The workflow runs the agent image `ghcr.io/ranjithkumar-noone/pqc-agent` (version 0.2.0-rc.6, pinned by digest). While that image is **private**, GitHub's container registry (GHCR) only serves it to a logged-in account that has been given read access to it. Each job therefore has a **Registry login** step before the agent runs, and a **Registry logout** step at the end that always runs.
 
 Add two more repository secrets:
 - `PQC_REGISTRY_USER`: the GitHub username that owns the token below.
