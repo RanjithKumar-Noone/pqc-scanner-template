@@ -140,7 +140,31 @@ case_ perm-quoted-key     PERMISSIONS 's#^(  id-token: write.*)$#\1\n  "actions"
 case_ perm-job-quoted     PERMISSIONS 's#^(  plan:)$#\1\n    "permissions": write-all#'                    # OQ-9
 # TRIGGER (OQ-10)
 case_ extra-trigger       TRIGGER 's#^on:$#on:\n  pull_request_target:#'
-case_ push-trigger        TRIGGER 's#^on:$#on:\n  push:#'
+# GH-13 OQ-95: the only other trigger is the registration push (branches main/master, path pqc-scan.yml),
+# and every job carries the dispatch guard, so a push run starts no job.
+PUSH_KEYS='push trigger must set exactly branches and paths'
+PUSH_BR='push branches must be exactly [main, master]'
+PUSH_PATHS='push paths must be exactly [.github/workflows/pqc-scan.yml]'
+ON_MSG='on: must be workflow_dispatch'
+G="github.event_name == 'workflow_dispatch'"
+case_ push-trigger        TRIGGER '/^    branches: \[main, master\]$/d; /^    paths: \[\.github\/workflows\/pqc-scan\.yml\]$/d' "$PUSH_KEYS"
+case_ trig-push-no-paths  TRIGGER '/^    paths: \[\.github\/workflows\/pqc-scan\.yml\]$/d' "$PUSH_KEYS"
+case_ trig-push-no-branches TRIGGER '/^    branches: \[main, master\]$/d' "$PUSH_KEYS"
+case_ trig-push-extra-path TRIGGER 's#^    paths: \[\.github/workflows/pqc-scan\.yml\]$#    paths: [.github/workflows/pqc-scan.yml, pqc-scanner.yml]#' "$PUSH_PATHS"
+case_ trig-push-glob-path TRIGGER 's#^    paths: \[\.github/workflows/pqc-scan\.yml\]$#    paths: ["**"]#' "$PUSH_PATHS"
+case_ trig-push-extra-branch TRIGGER 's#^    branches: \[main, master\]$#    branches: [main, master, dev]#' "$PUSH_BR"
+case_ trig-push-glob-branch TRIGGER 's#^    branches: \[main, master\]$#    branches: ["**"]#' "$PUSH_BR"
+case_ trig-push-tags      TRIGGER 's#^(    paths: \[\.github/workflows/pqc-scan\.yml\])$#\1\n    tags: ["*"]#' "$PUSH_KEYS"
+case_ trig-push-paths-ignore TRIGGER 's#^(    paths: \[\.github/workflows/pqc-scan\.yml\])$#\1\n    paths-ignore: [docs/x]#' "$PUSH_KEYS"
+case_ trig-pull-request   TRIGGER 's#^  push:$#  pull_request:\n    paths: [.github/workflows/pqc-scan.yml]\n  push:#' "$ON_MSG"
+case_ trig-schedule       TRIGGER 's#^  push:$#  schedule:\n    - cron: "0 0 * * *"\n  push:#' "$ON_MSG"
+case_ trig-dispatch-gone  TRIGGER 's#^  workflow_dispatch:$#  workflow_call:#' "$ON_MSG"
+case_ guard-plan-missing  GUARD "/^    if: $G\$/d" "job 'plan' must have exactly if:"
+case_ guard-scan-missing  GUARD "s#^    if: $G && (needs\\..*)\$#    if: \\1#" "job 'scan' must have exactly if:"
+case_ guard-plan-or-true  GUARD "s#^(    if: $G)\$#\\1 || true#" "job 'plan' must have exactly if:"
+case_ guard-scan-or-true  GUARD "s#^(    if: $G && needs\\..*)\$#\\1 || true#" "job 'scan' must have exactly if:"
+case_ guard-plan-push     GUARD "s#^    if: $G\$#    if: github.event_name == 'push'#" "job 'plan' must have exactly if:"
+case_ guard-plan-always   GUARD "s#^    if: $G\$#    if: always()#" "job 'plan' must have exactly if:"
 # CHECKOUT (OQ-10)
 case_ checkout-repository CHECKOUT '0,/persist-credentials: false/s##persist-credentials: false\n          repository: acme/other#'
 case_ checkout-token      CHECKOUT '0,/persist-credentials: false/s##persist-credentials: false\n          token: ${{ secrets.OTHER }}#'
@@ -248,6 +272,12 @@ ok_   ok-self-hosted      's#runs-on: ubuntu-latest#runs-on: [self-hosted, linux
 ok_   ok-max-parallel     's#max-parallel: 5 #max-parallel: 10 #'
 ok_   ok-no-login         '/^      - name: Registry login$/,/--password-stdin$/d; /^      - name: Registry logout$/,+2d'  # public image
 ok_   ok-login-renamed    's#name: Registry login#name: GHCR login#; s#name: Registry logout#name: GHCR logout#'
+# GH-13 OQ-95: the registration push is optional; equivalent spellings of the push trigger and the guard pass
+ok_   ok-no-push          '/^  push:$/,/^    paths: /d'
+ok_   ok-branches-reordered 's#branches: \[main, master\]#branches: [master, main]#'
+ok_   ok-branches-block   's#^    branches: \[main, master\]$#    branches:\n      - main\n      - master#'
+ok_   ok-path-quoted      's#paths: \[\.github/workflows/pqc-scan\.yml\]#paths: [".github/workflows/pqc-scan.yml"]#'
+ok_   ok-guard-wrapped    "s#^    if: $G\$#    if: \${{ $G }}#"
 
 # Guards for the ONLY filter itself (run only in a full run; the child runs never recurse into these).
 only_guard() { # <name> <expected exit> <expected text> <env assignments...>
