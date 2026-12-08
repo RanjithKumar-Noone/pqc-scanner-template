@@ -7,6 +7,8 @@
 #   - only THIS scanner repo is checked out; scanned repos are cloned by pqc-agent with
 #     YOUR read-only reader app token
 #   - the optional Registry login/logout pair only logs in to ghcr.io to pull the agent image
+#   - the push trigger only registers this workflow with GitHub (a workflow nobody has committed to
+#     cannot be dispatched); every job is guarded to workflow_dispatch, so a push run starts no job
 name: pqc-scan
 run-name: pqc-${{ inputs.batch_id }}
 
@@ -23,6 +25,10 @@ on:
         type: choice
         options: [scan, selftest]
         default: scan
+  # Registration only (OQ 95): no job runs on a push, see the `if:` on each job.
+  push:
+    branches: [main, master]
+    paths: [.github/workflows/pqc-scan.yml]
 
 permissions:
   contents: read   # only this scanner repo (for pqc-scanner.yml)
@@ -30,6 +36,7 @@ permissions:
 
 jobs:
   plan:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       jobs: ${{ steps.plan.outputs.jobs }}
@@ -65,7 +72,7 @@ jobs:
 
   scan:
     needs: plan
-    if: needs.plan.outputs.jobs != '[]'
+    if: github.event_name == 'workflow_dispatch' && needs.plan.outputs.jobs != '[]'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
