@@ -26,6 +26,8 @@ You create one private repo in your GitHub organisation from this template. When
 2. **Owner:** your organisation. **Name:** e.g. `pqc-scanner`. **Visibility:** Private.
 3. Click **Create repository**.
 
+Creating the repo is the first commit to `pqc-scan.yml`. That commit only registers the workflow with GitHub so the platform can start it; no job runs on it.
+
 ### 2. Edit `pqc-scanner.yml`
 - `platformUrl`: the URL shown in the platform under **Integrations → GitHub**.
 - `allowRepos`: the repos this scanner may scan, e.g. `["your-org/*"]` or a list of specific repos. The agent **refuses** any job outside this list, even when the platform asks for it.
@@ -112,7 +114,8 @@ The `run-once` script starts with `mkdir -m 0777 pqc-audit &&`: the agent runs a
 | The registry login step is exactly the template: the token only through `env:` from the two secrets and `--password-stdin`, only to `ghcr.io`; the logout always runs last | The pull credential is never on a command line or in the log, and does not outlive the job |
 | No `${{ … }}` in any `run:` script, `with: script:`, or `with:` of a `docker://` step; inputs reach the shell only through the fixed `env:` entries | Prevents script injection through workflow inputs |
 | `permissions` is exactly `contents: read` and `id-token: write`, with no job-level permissions | Least privilege |
-| `on:` is only `workflow_dispatch` | Only the platform's dispatch (or you, by hand) starts a scan; nothing runs on PRs or pushes |
+| `on:` is `workflow_dispatch`, plus only the registration `push` (exactly `branches: [main, master]`, `paths: [.github/workflows/pqc-scan.yml]`) | GitHub can only dispatch a workflow that a commit has touched; the push run exists only to register it. Nothing else (pull requests, schedules, other pushes) starts the workflow |
+| Every job has exactly `if: github.event_name == 'workflow_dispatch'` (the `scan` job: `… && needs.plan.outputs.jobs != '[]'`) | A push run starts no job: no runner, no secrets, no image pull. Only the platform's dispatch (or you, by hand) starts a scan |
 | `actions/checkout` sets nothing except `persist-credentials: false`, and runs once per job, as its first step | Only this scanner repo is checked out; scanned code is cloned only by the agent with your reader app. A later checkout would clean the workspace and could delete the audit record before it is uploaded |
 | The `run-once` container is exactly the read-only, tmpfs template | Scanned code runs in a locked-down, throwaway container |
 | The audit upload runs after `run-once` with exactly `if: always()`, `path: pqc-audit/` and `retention-days` of at least 30 | You always keep a record of exactly what was sent |
@@ -121,8 +124,8 @@ The `run-once` script starts with `mkdir -m 0777 pqc-audit &&`: the agent runs a
 
 | Where | You may change |
 |---|---|
-| Top level | `name`, `run-name`, `concurrency`, and the `workflow_dispatch` inputs (not checked: the platform only sends `batch_id`, and the Validate input step still rejects anything that is not a UUID) |
-| Each job (`plan`, `scan`) | `name`, `runs-on` (e.g. self-hosted runners), `timeout-minutes`, `if`, `strategy` (e.g. `max-parallel`, `fail-fast`), `needs`, `outputs` (not checked beyond the key; the scan job needs `needs: plan` and the plan job's `jobs` output to work) |
+| Top level | `name`, `run-name`, `concurrency`, and the `workflow_dispatch` inputs (not checked: the platform only sends `batch_id`, and the Validate input step still rejects anything that is not a UUID). You may delete the registration `push` trigger, once GitHub has registered the workflow |
+| Each job (`plan`, `scan`) | `name`, `runs-on` (e.g. self-hosted runners), `timeout-minutes`, `strategy` (e.g. `max-parallel`, `fail-fast`), `needs`, `outputs` (not checked beyond the key; the scan job needs `needs: plan` and the plan job's `jobs` output to work) |
 | Registry login + logout | delete both together in a job (public image) |
 | Any step | `name` (keep the `id`s: the plan step needs `id: plan` — checked — and the run-once step reads the token from `id: reader`) |
 | Reader token step | `with:` `app-id`, `private-key`, `owner`, `repositories` (e.g. to restrict the token to some repos) |
@@ -130,7 +133,8 @@ The `run-once` script starts with `mkdir -m 0777 pqc-audit &&`: the agent runs a
 | The two `docker run` scripts | the image tag/digest (the same in both), the `run-once` tmpfs size, and an optional `--platform <os/arch>` straight after `--rm` |
 
 Everything else is rejected. That includes:
-- `env:`, `defaults:`, `container:`, `services:` or `concurrency:` on a job
+- `env:`, `defaults:`, `container:`, `services:` or `concurrency:` on a job, or any change to a job's `if:`
+- any other trigger, or another branch or path on the registration `push`
 - `timeout-minutes`, `continue-on-error`, `shell` or `if` on a step (except `if: always()` on the audit upload and the registry logout)
 - a registry login action such as `docker/login-action`, or any change to the login/logout scripts
 - any other `with:` entry, such as `if-no-files-found`
