@@ -2,7 +2,8 @@
 - Spec: docs/specs/P2-05-GITHUB-AND-MODE-B.md §4.4 (trigger rule changed by founders' decision 2026-12-08,
   wording in docs/spec-changes/P2-05-4.4-oq95.md), §5 GH-13
 - Test IDs: `scripts/check-test-ids.sh docs/specs/P2-05-GITHUB-AND-MODE-B.md --only '^GH-13$'` → `IDs: 1, missing: 0`
-- CI run: not pushed yet (branch `fix/oq95-oq96`). Local: `scripts/template-selfcheck.sh .github/workflows` = OK;
+- CI run: PR #7 (https://github.com/RanjithKumar-Noone/pqc-scanner-template/pull/7), green: template-selfcheck,
+  including the full `scripts/tests/run.sh`. Local: `scripts/template-selfcheck.sh .github/workflows` = OK;
   `scripts/tests/run.sh` = full local run still in progress when the PR was opened (15 cases ok, 0 failed so far; about 70 s per case on Windows), and CI runs the full suite; actionlint 0 findings; shellcheck clean
 - Deviations from spec (each with ADR link): the §4.4 trigger rule changes. The founders decided it on 2026-12-08
   (Ranjith), and the exact wording for the platform spec is in docs/spec-changes/P2-05-4.4-oq95.md. No ADR: the
