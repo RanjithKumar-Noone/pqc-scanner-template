@@ -22,7 +22,11 @@
 #   CHECKOUT    (all files) actions/checkout (any casing) never gets repository:, token: or ssh-key:
 #               (pqc-scan) exactly one checkout per job, as its first step
 #   PERMISSIONS (pqc-scan) top-level permissions exactly contents: read + id-token: write; none per job
-#   TRIGGER     (pqc-scan) on: exactly workflow_dispatch
+#   TRIGGER     (pqc-scan) on: exactly workflow_dispatch, plus optionally the registration push (OQ 95):
+#               push with exactly branches [main, master] and paths [.github/workflows/pqc-scan.yml]
+#   GUARD       (pqc-scan) every job's if: is exactly the dispatch guard (plan, other jobs:
+#               github.event_name == 'workflow_dispatch'; scan: that && needs.plan.outputs.jobs != '[]'),
+#               so a push run starts no job; an optional ${{ }} wrapper is allowed
 #   SANDBOX     (pqc-scan) exactly one run-once step, matching the read-only/tmpfs template (incl. its
 #               leading `mkdir -m 0777 pqc-audit &&`)
 #   AUDIT       (pqc-scan) upload-artifact after run-once with if: always(), path pqc-audit/, retention ≥ 30
@@ -61,6 +65,7 @@ EXTRACT='explode(.) | (
 ( to_entries | .[] | ["TOPKEY", (.value|line), "-", "x" + (.key|@base64)] ),
 ( (.jobs // {}) | to_entries | .[] | .key as $j | .value as $v | (
   ( $v | to_entries | .[] | ["JOBKEY", (.value|line), $j, "x" + (.key|@base64)] ),
+  ( ["JOBIF", ($v|line), $j, "x" + ((($v["if"] // "")|to_string)|@base64)] ),
   ( $v | select(has("uses")) | ["JOBUSES", (.uses|line), $j, "x" + (.uses|to_string|@base64)] ),
   ( $v | select(has("permissions")) | ["JOBPERM", (.permissions|line), $j, "x"] ),
   ( $v | select(has("container")) | .container as $c |
@@ -82,7 +87,12 @@ EXTRACT='explode(.) | (
   ) )
 ) ),
 ["TOPPERM", (.permissions|line), "-", "x" + (((.permissions|select(tag=="!!map")|to_entries|sort_by(.key)|map(.key + "=" + (.value|to_string))|join(",")) // ("SCALAR=" + (.permissions|to_string)))|@base64)],
-["ON", (.on|line), "-", "x" + (((.on|select(tag=="!!map")|keys|join(",")) // ("SCALAR=" + (.on|to_string)))|@base64)])'
+["ON", (.on|line), "-", "x" + (((.on|select(tag=="!!map")|keys|sort|join(",")) // ("SCALAR=" + (.on|to_string)))|@base64)],
+( .on | select(tag=="!!map") | select(has("push")) | .push as $p |
+  ["ONPUSH", ($p|line), "-",
+   "x" + ((($p|select(tag=="!!map")|keys|sort|join(",")) // ("SCALAR=" + ($p|tag)))|@base64),
+   "x" + ((($p.branches|select(tag=="!!seq")|map(to_string)|sort|join(",")) // ("SCALAR=" + ($p.branches|to_string)))|@base64),
+   "x" + ((($p.paths|select(tag=="!!seq")|map(to_string)|sort|join(",")) // ("SCALAR=" + ($p.paths|to_string)))|@base64)] ))'
 
 IMG='[a-z0-9][a-z0-9._-]*(:[0-9]+)?(/[a-z0-9._-]+)*(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?@sha256:[0-9a-f]{64}'
 IMAGE_RE="^${IMG}\$"
@@ -108,6 +118,12 @@ JOB_KEYS="name runs-on needs if outputs strategy steps timeout-minutes"
 ENV_BATCH='BATCH=${{ inputs.batch_id }}'
 ENV_SCAN='JOB=${{ matrix.job }} PQC_SCM_TOKEN=${{ steps.reader.outputs.token }}'
 ENV_LOGIN='PQC_REGISTRY_TOKEN=${{ secrets.PQC_REGISTRY_TOKEN }} PQC_REGISTRY_USER=${{ secrets.PQC_REGISTRY_USER }}'
+# OQ 95: the registration push trigger and the job guard that keeps a push run from starting any job.
+PUSH_BRANCHES='main,master'
+PUSH_PATHS='.github/workflows/pqc-scan.yml'
+GUARD_EXPR="github.event_name == 'workflow_dispatch'"
+GUARD_SCAN="$GUARD_EXPR && needs.plan.outputs.jobs != '[]'"
+GUARD_WRAP='^\$\{\{ ?(.*[^ ]) ?\}\}$'
 
 check_image() { # <file> <line> <image> <what>
   [[ "$3" =~ $IMAGE_RE ]] && return 0
@@ -127,9 +143,9 @@ for f in "${files[@]}"; do
   if ! recs=$(yq_run -o=tsv "$EXTRACT" < "$f" 2>&1); then
     report "$f:0 PARSE yq could not parse the workflow: $recs"; continue
   fi
-  unset S_LINE S_KEYS S_USES S_IF S_RUN S_TAG S_ID W E JOBSTEPS
-  declare -A S_LINE=() S_KEYS=() S_USES=() S_IF=() S_RUN=() S_TAG=() S_ID=() W=() E=() JOBSTEPS=()
-  jobs_seen=""; seen_top=0
+  unset S_LINE S_KEYS S_USES S_IF S_RUN S_TAG S_ID W E JOBSTEPS JOB_IF JOB_IF_LN
+  declare -A S_LINE=() S_KEYS=() S_USES=() S_IF=() S_RUN=() S_TAG=() S_ID=() W=() E=() JOBSTEPS=() JOB_IF=() JOB_IF_LN=()
+  jobs_seen=""; seen_top=0; on_push=0; seen_push=0
 
   while IFS=$'\t' read -r kind ln job a b c d e g h; do
     case "$kind" in
@@ -163,12 +179,30 @@ for f in "${files[@]}"; do
         fi ;;
       ON)
         seen_top=$((seen_top+1)); trig=$(b64d "$a")
-        if (( is_scan )) && [[ "$trig" != workflow_dispatch ]]; then
-          report "$f:$ln TRIGGER on: must be exactly workflow_dispatch (got: $trig)"
+        [[ "$trig" == push,workflow_dispatch ]] && on_push=1
+        if (( is_scan )) && [[ "$trig" != workflow_dispatch && "$trig" != push,workflow_dispatch ]]; then
+          report "$f:$ln TRIGGER on: must be workflow_dispatch, optionally with the registration push (got: $trig)"
         fi ;;
+      ONPUSH)
+        seen_push=1
+        (( is_scan )) || continue
+        pkeys=$(b64d "$a"); pbr=$(b64d "$b"); ppaths=$(b64d "$c")
+        if [[ "$pkeys" != branches,paths ]]; then
+          report "$f:$ln TRIGGER push trigger must set exactly branches and paths (got: ${pkeys:-none})"
+        fi
+        if [[ "$pbr" != "$PUSH_BRANCHES" ]]; then
+          report "$f:$ln TRIGGER push branches must be exactly [main, master] (got: $pbr)"
+        fi
+        if [[ "$ppaths" != "$PUSH_PATHS" ]]; then
+          report "$f:$ln TRIGGER push paths must be exactly [$PUSH_PATHS] (got: $ppaths)"
+        fi ;;
+      JOBIF) JOB_IF[$job]=$(b64d "$a"); JOB_IF_LN[$job]=$ln ;;
     esac
   done <<<"$recs"
   (( seen_top == 2 )) || report "$f:0 PARSE incomplete extraction (internal error)"
+  if (( is_scan && on_push && ! seen_push )); then
+    report "$f:0 PARSE incomplete extraction of the push trigger (internal error)"
+  fi
 
   plan_img=""; scan_img=""; plan_ln=0; scan_ln=0
   for job in $jobs_seen; do
@@ -284,6 +318,18 @@ for f in "${files[@]}"; do
       order="$order $cls"
     done
     (( is_scan )) || continue
+
+    # ---- job guard (OQ 95): exact values, not a prefix — `<guard> && x || true` would run on push ----
+    want=$GUARD_EXPR; [[ "$job" == scan ]] && want=$GUARD_SCAN
+    if [[ ! -v "JOB_IF[$job]" ]]; then
+      report "$f:0 PARSE incomplete extraction of job '$job' if: (internal error)"
+    else
+      g=$(norm "${JOB_IF[$job]}")
+      [[ "$g" =~ $GUARD_WRAP ]] && g=${BASH_REMATCH[1]}
+      if [[ "$g" != "$want" ]]; then
+        report "$f:${JOB_IF_LN[$job]} GUARD job '$job' must have exactly if: $want (got: ${g:-none})"
+      fi
+    fi
 
     # ---- job structure ----
     # Exactly one checkout, as the first step: a later checkout's `clean: true` (git clean -ffdx) could
